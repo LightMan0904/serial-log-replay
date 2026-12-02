@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+build/
+dist/
+.pytest_cache/
+_ui*.png
+_tmp*
+build.log
+
+# 原始日志/导出物不提交；仓库只保留脱敏演示日志
+*.log
+!docs/*.log
+*.zip
+*.csv
