@@ -84,7 +84,8 @@ QPushButton:disabled, QToolButton:disabled {{
     border-color: {c['border']};
     background: {c['panel']};
 }}
-QToolButton::menu-indicator {{ width: auto; }}
+QToolButton::menu-indicator {{ image: none; width: 0px; }}
+QToolButton#textMenuButton {{ padding-right: 8px; }}
 QToolButton#dateArrow {{
     border: 1px solid {c['border']};
     border-left: none;

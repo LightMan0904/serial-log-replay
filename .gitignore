@@ -7,6 +7,10 @@ _ui*.png
 _tmp*
 build.log
 
+# 内部脱敏/公开发布流水线与模板，不进入公开仓库
+tools/
+.public_staging/
+
 # 原始日志/导出物不提交；仓库只保留脱敏演示日志
 *.log
 !docs/*.log

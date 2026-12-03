@@ -172,7 +172,7 @@ def test_detail_collapse_and_double_click_restore(monkeypatch):
 def test_title_icon_and_cancel_replacement(monkeypatch):
     app, w = make_window(monkeypatch)
     assert "串口日志回放统计" in w.windowTitle()
-    assert "0.3.0" in w.windowTitle()
+    assert "0.5.0" in w.windowTitle()
     assert not w.windowIcon().isNull()
     assert not hasattr(w, "cancel_btn")
     assert not w.stop_btn.isVisible()

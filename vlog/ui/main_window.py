@@ -78,9 +78,10 @@ from .dialogs import ConfirmDialog, ExportProgressDialog, NoticeDialog
 from .event_editor import EventEditorDialog
 from .event_panel import EventDrawer, EventPanel
 from .labels import level_label, seconds
+from .menu_button import TextMenuButton
 from .models import HitModel
 from .theme import qss
-from .wheel import ShiftWheelFilter
+from .wheel import AutoScrollWheelFilter, ShiftWheelFilter
 
 TIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -141,7 +142,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 0.3.0")
+        self.setWindowTitle("串口日志回放统计  版本 0.5.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -188,6 +189,8 @@ class MainWindow(QMainWindow):
         self._live_time_end = None
         self._live_keep_unknown = True
         self._live_scope = "all"
+        self._auto_scroll = False
+        self._center_pending = False
 
         self._build_ui()
         self._apply_theme()
@@ -226,6 +229,12 @@ class MainWindow(QMainWindow):
         self.file_label = QLabel("把串口日志文件拖进来，或点“打开日志”")
         self.file_label.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
         self.file_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.scroll_btn = QToolButton()
+        self.scroll_btn.setText("滚动")
+        self.scroll_btn.setCheckable(True)
+        self.scroll_btn.setEnabled(False)
+        self.scroll_btn.setToolTip("仅实时录制日志可自动滚动")
+        self.scroll_btn.toggled.connect(self._on_scroll_toggled)
         self.state_label = QLabel("未加载")
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["自动检测", "全程分析", "实时跟随"])
@@ -238,13 +247,9 @@ class MainWindow(QMainWindow):
         self.profile_combo.blockSignals(False)
         self.profile_combo.currentIndexChanged.connect(self._profile_changed)
         self.profile_combo.setToolTip("选择内置事件配置方案，可手动切换")
-        self.columns_btn = QToolButton()
-        self.columns_btn.setText("列显示")
-        self.columns_btn.setPopupMode(QToolButton.InstantPopup)
+        self.columns_btn = TextMenuButton("列显示")
         self._build_column_menu()
-        self.export_btn = QToolButton()
-        self.export_btn.setText("导出")
-        self.export_btn.setPopupMode(QToolButton.InstantPopup)
+        self.export_btn = TextMenuButton("导出")
         em = QMenu(self.export_btn)
         em.addAction("导出当前结果为表格").triggered.connect(self.export_csv)
         em.addAction("导出事件统计为说明文件").triggered.connect(self.export_markdown)
@@ -254,6 +259,7 @@ class MainWindow(QMainWindow):
         self.theme_btn.clicked.connect(self._toggle_theme)
         top.addWidget(self.open_btn)
         top.addWidget(self.file_label, 1)
+        top.addWidget(self.scroll_btn)
         top.addWidget(self.state_label)
         top.addWidget(QLabel("模式"))
         top.addWidget(self.mode_combo)
@@ -351,6 +357,12 @@ class MainWindow(QMainWindow):
         self.table.clicked.connect(self._table_clicked)
         self._table_wheel = ShiftWheelFilter(self.table, self)
         self.table.viewport().installEventFilter(self._table_wheel)
+        self._auto_scroll_wheel = AutoScrollWheelFilter(self._on_main_content_wheel, self)
+        self.table.viewport().installEventFilter(self._auto_scroll_wheel)
+        self.table.verticalScrollBar().sliderPressed.connect(self._on_manual_scroll)
+        self.table.verticalScrollBar().actionTriggered.connect(
+            self._on_manual_scroll_action
+        )
         self.left_split.addWidget(self.table)
 
         self.detail = QFrame()
@@ -491,6 +503,55 @@ class MainWindow(QMainWindow):
         self.table.setColumnWidth(3, 72)
 
     # ------------------------------------------------------------------
+    def _on_scroll_toggled(self, checked: bool):
+        self._set_auto_scroll(checked, "按钮")
+
+    def _set_auto_scroll(self, enabled: bool, reason: str = ""):
+        enabled = bool(enabled)
+        self._auto_scroll = enabled
+        if hasattr(self, "scroll_btn"):
+            self.scroll_btn.blockSignals(True)
+            self.scroll_btn.setChecked(enabled)
+            self.scroll_btn.blockSignals(False)
+            if enabled:
+                self.scroll_btn.setToolTip("滚动中：自动显示最新日志；再次按下停止")
+            else:
+                self.scroll_btn.setToolTip("已停止自动滚动；按下恢复跟随")
+        if enabled:
+            self._scroll_to_bottom()
+        elif reason:
+            self.status_label.setText(f"已停止自动滚动（{reason}）")
+
+    def _scroll_to_bottom(self):
+        if not hasattr(self, "table"):
+            return
+        self.table.scrollToBottom()
+
+    def _on_main_content_wheel(self):
+        if self._auto_scroll:
+            self._set_auto_scroll(False, "鼠标滚轮")
+
+    def _on_manual_scroll(self):
+        if self._auto_scroll:
+            self._set_auto_scroll(False, "手动拖动滚动条")
+
+    def _on_manual_scroll_action(self, _action: int):
+        if self._auto_scroll:
+            self._set_auto_scroll(False, "滚动条操作")
+
+    def _refresh_file_label(self):
+        if not self.source:
+            return
+        try:
+            size = self.source.size
+        except OSError:
+            return
+        name = os.path.basename(self.source.path)
+        text = f"{name}   {size / 1024 / 1024:.2f} 兆字节"
+        if self.file_label.text() != text:
+            self.file_label.setText(text)
+
+    # ------------------------------------------------------------------
     def _apply_theme(self):
         QApplication.instance().setStyleSheet(qss(self.dark))
         self.hit_model.set_dark(self.dark)
@@ -506,37 +567,53 @@ class MainWindow(QMainWindow):
     def _restore_or_center(self):
         screen = QApplication.primaryScreen()
         avail = screen.availableGeometry() if screen else None
-        geo = self.settings.get("geometry_v2")
-        self.resize(1360, 820)
+        width, height = 1360, 820
+        saved = self.settings.get("window_size")
+        legacy = self.settings.get("geometry_v2")
+        try:
+            if isinstance(saved, list) and len(saved) >= 2:
+                width, height = int(saved[0]), int(saved[1])
+            elif isinstance(legacy, list) and len(legacy) == 4:
+                width, height = int(legacy[2]), int(legacy[3])
+        except (TypeError, ValueError):
+            width, height = 1360, 820
+        width, height = max(600, width), max(400, height)
         if avail:
-            self.resize(
-                min(self.width(), int(avail.width() * 0.9)),
-                min(self.height(), int(avail.height() * 0.9)),
-            )
-        restored = False
-        if self.ui_version >= 2 and isinstance(geo, list) and len(geo) == 4 and avail:
-            try:
-                x, y, w, h = [int(v) for v in geo]
-                rect = self.frameGeometry()
-                rect.setRect(x, y, min(w, self.width()), min(h, self.height()))
-                if avail.intersects(rect) and avail.contains(rect.center()):
-                    self.setGeometry(rect)
-                    restored = True
-            except Exception:
-                pass
-        if not restored and avail:
-            x = avail.x() + (avail.width() - self.width()) // 2
-            y = avail.y() + (avail.height() - self.height()) // 2
-            self.move(max(avail.x(), x), max(avail.y(), y))
-        self.ui_version = 2
+            width = min(width, int(avail.width() * 0.9))
+            height = min(height, int(avail.height() * 0.9))
+        self.resize(width, height)
+        # Position is intentionally not restored: every launch centers the
+        # window after the native frame has been created.
+        self._center_pending = True
+        self.ui_version = 3
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._center_pending:
+            self._center_pending = False
+            QTimer.singleShot(0, self._center_on_screen)
+
+    def _center_on_screen(self):
+        screen = QApplication.primaryScreen()
+        if not screen:
+            return
+        avail = screen.availableGeometry()
+        frame = self.frameGeometry()
+        x = avail.x() + max(0, (avail.width() - frame.width()) // 2)
+        y = avail.y() + max(0, (avail.height() - frame.height()) // 2)
+        self.move(x, y)
 
     def _save_settings(self):
+        normal = self.normalGeometry() if self.isMaximized() else self.geometry()
+        width, height = normal.width(), normal.height()
+        if width <= 0 or height <= 0:
+            width, height = self.width(), self.height()
         self.settings.update(
             {
                 "theme": "dark" if self.dark else "light",
                 "last_dir": self.last_dir,
-                "geometry_v2": [self.x(), self.y(), self.width(), self.height()],
-                "ui_version": 2,
+                "window_size": [width, height],
+                "ui_version": 3,
                 "event_profile": self.profile,
                 "visible_columns": sorted(self.visible_cols),
                 "keep_unknown_time": self.keep_unknown_cb.isChecked(),
@@ -597,7 +674,7 @@ class MainWindow(QMainWindow):
         self.profile_combo.blockSignals(True)
         self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(self.profile)))
         self.profile_combo.blockSignals(False)
-        self.file_label.setText(os.path.basename(path) + f"   {probe.size/1024/1024:.2f} 兆字节")
+        self._refresh_file_label()
         self.file_label.setToolTip(path)
         self._pending_path = path
         self._pending_size = probe.size
@@ -639,6 +716,8 @@ class MainWindow(QMainWindow):
         self.count_label.setText("")
         self.current_query = None
         self.view_mode = "all"
+        self._set_auto_scroll(False)
+        self.scroll_btn.setEnabled(False)
 
     # ------------------------------------------------------------------
     def _start_scan(self):
@@ -646,6 +725,8 @@ class MainWindow(QMainWindow):
             return
         self._stop_all()
         self.live = False
+        self._set_auto_scroll(False)
+        self.scroll_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.search_btn.setEnabled(False)
@@ -716,6 +797,9 @@ class MainWindow(QMainWindow):
         self._last_stats_ts = 0
         self.tail_timer.start(500)
         self.event_panel.update_snapshot(self.dyn.snapshot())
+        self.scroll_btn.setEnabled(True)
+        self._set_auto_scroll(True)
+        self._refresh_file_label()
         self._set_state("录制中", "#4caf72")
         self.status_label.setText("实时跟随：从当前时刻开始显示全部新日志")
         self.count_label.setText("实时 0 行")
@@ -739,6 +823,9 @@ class MainWindow(QMainWindow):
         self.tail_last_pc = None
         self.event_panel.update_snapshot(self.dyn.snapshot())
         self.tail_timer.start(500)
+        self.scroll_btn.setEnabled(True)
+        self._set_auto_scroll(True)
+        self._refresh_file_label()
         self._set_state("录制中", "#4caf72")
         self.status_label.setText("实时跟随：从本次回车时刻开始显示")
         self.count_label.setText("实时 0 行")
@@ -747,6 +834,7 @@ class MainWindow(QMainWindow):
         if not self.source or self.index is None or self.dyn is None:
             return
         reset, lines = self.source.read_new()
+        self._refresh_file_label()
         if reset:
             self._reset_live_from_now()
             return
@@ -792,6 +880,8 @@ class MainWindow(QMainWindow):
             if self.current_query is None
             else f"命中 {self.hit_model.rowCount():,}"
         )
+        if self._auto_scroll:
+            QTimer.singleShot(0, self._scroll_to_bottom)
         now = time.time()
         if now - self._last_stats_ts > 1.0:
             self._last_stats_ts = now
@@ -887,6 +977,8 @@ class MainWindow(QMainWindow):
                     self._apply_columns()
                     self.view_mode = "hits"
                     self.status_label.setText("实时跟随：从本次回车时刻开始，按当前过滤条件显示")
+                    if self._auto_scroll:
+                        QTimer.singleShot(0, self._scroll_to_bottom)
                 return
             if (
                 not self.live
@@ -963,6 +1055,8 @@ class MainWindow(QMainWindow):
         self.hit_model.set_hits(res.hits)
         self._apply_columns()
         self.view_mode = "hits"
+        if self._auto_scroll:
+            QTimer.singleShot(0, self._scroll_to_bottom)
         unknown = sum(1 for h in res.hits if h.time_note.startswith("无设备时间"))
         extra = f"，无设备时间保留 {unknown}" if unknown else ""
         self.count_label.setText(f"命中 {len(res.hits):,}")

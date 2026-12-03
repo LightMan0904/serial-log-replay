@@ -40,3 +40,22 @@ class ShiftWheelFilter(QObject):
         if event.type() == QEvent.Wheel and apply_shift_wheel(self.area, event):
             return True
         return False
+
+
+class AutoScrollWheelFilter(QObject):
+    """Stop live auto-follow on any wheel event in the main log viewport.
+
+    The event is deliberately not consumed: after stopping auto-scroll the
+    normal vertical wheel handling (or ShiftWheelFilter horizontal handling)
+    should still scroll the table.
+    """
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Wheel:
+            self.callback()
+        return False
+
