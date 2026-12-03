@@ -67,11 +67,12 @@ from ..eventdefs import (
 from ..lineindex import LineIndex
 from ..parser import PCDateTracker, decode_bytes, fmt_dev, fmt_pc, parse_line
 from ..resources import resource_path
+from ..rtf import discard_document
 from ..rules import default_rules_path, load_rules
 from ..search import Hit, Query, _time_filter, parse_query
 from ..settings import load_settings, save_settings
 from ..source import LogSource, detect_record_state, probe_file
-from ..workers import ScanV2Worker, SearchWorker
+from ..workers import RtfConvertWorker, ScanV2Worker, SearchWorker
 from .all_lines import AllLinesModel
 from .datetime_field import DateTimeField
 from .dialogs import ConfirmDialog, ExportProgressDialog, NoticeDialog
@@ -142,7 +143,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 0.5.0")
+        self.setWindowTitle("串口日志回放统计  版本 0.6.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -170,6 +171,8 @@ class MainWindow(QMainWindow):
 
         self.scan_worker: ScanV2Worker | None = None
         self.search_worker: SearchWorker | None = None
+        self.rtf_worker: RtfConvertWorker | None = None
+        self._open_seq = 0
         self.tail_timer = QTimer(self)
         self.tail_timer.timeout.connect(self._tail_tick)
         self.tail_tracker: PCDateTracker | None = None
@@ -542,12 +545,17 @@ class MainWindow(QMainWindow):
     def _refresh_file_label(self):
         if not self.source:
             return
-        try:
-            size = self.source.size
-        except OSError:
-            return
-        name = os.path.basename(self.source.path)
+        if self.source.source_format == "rtf":
+            size = self.source.display_size
+        else:
+            try:
+                size = self.source.size
+            except OSError:
+                return
+        name = os.path.basename(self.source.display_path)
         text = f"{name}   {size / 1024 / 1024:.2f} 兆字节"
+        if self.source.source_format == "rtf":
+            text += f"   RTF 日志 {self.source.start_date.isoformat()}"
         if self.file_label.text() != text:
             self.file_label.setText(text)
 
@@ -622,6 +630,7 @@ class MainWindow(QMainWindow):
         save_settings(self.settings)
 
     def closeEvent(self, event):
+        self._stop_rtf()
         self._stop_all()
         try:
             QApplication.instance().removeEventFilter(self)
@@ -635,7 +644,10 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def open_dialog(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, "打开串口日志", self.last_dir, "日志文件 (*.log *.txt);;所有文件 (*.*)"
+            self,
+            "打开串口日志",
+            self.last_dir,
+            "日志文件 (*.log *.txt *.rtf);;文本日志 (*.log *.txt);;RTF 日志 (*.rtf);;所有文件 (*.*)",
         )
         if path:
             self.open_path(path)
@@ -655,17 +667,20 @@ class MainWindow(QMainWindow):
         if not os.path.isfile(path):
             self._warn("文件不存在", path)
             return
+        self._open_seq += 1
         probe = probe_file(path)
         if probe.kind == "rtf":
-            self._warn("暂不支持富文本格式", "请先把文件转换为文本日志后再打开。")
+            self._open_rtf(path, probe)
             return
         if probe.kind in ("empty", "unknown"):
             self._warn("无法识别", "文件为空或不是可识别的串口文本日志。")
             return
+        self._stop_rtf()
         self._stop_all()
         if self.source:
             self.source.close()
         self.source = LogSource(path)
+        self._set_time_basis(False)
         self.time_start.setBaseDate(self.source.start_date)
         self.time_end.setBaseDate(self.source.start_date)
         self.last_dir = os.path.dirname(path) or self.last_dir
@@ -687,6 +702,107 @@ class MainWindow(QMainWindow):
         self.close_drawer()
         self._clear_view()
         QTimer.singleShot(1200, self._finish_probe)
+
+    def _set_time_basis(self, pc_time: bool):
+        self.time_label.setText("时间（电脑时间）" if pc_time else "时间（设备时间）")
+        self.time_label.setToolTip(
+            "RTF 日志按行首电脑时间和文件日期过滤"
+            if pc_time
+            else "统一按设备时间过滤；无设备时间的行默认保留并标出估算值"
+        )
+
+    def _stop_rtf(self):
+        worker = self.rtf_worker
+        self.rtf_worker = None
+        if worker is not None:
+            try:
+                worker.done.disconnect()
+                worker.failed.disconnect()
+            except (RuntimeError, TypeError):
+                pass
+            if worker.isRunning():
+                worker.requestInterruption()
+                worker.wait(5000)
+
+    def _open_rtf(self, path: str, probe):
+        self._stop_rtf()
+        self._stop_all()
+        if self.source:
+            self.source.close()
+            self.source = None
+        self._pending_path = path
+        self._pending_size = probe.size
+        self.file_label.setText(
+            f"{os.path.basename(path)}   {probe.size / 1024 / 1024:.2f} 兆字节   RTF 日志"
+        )
+        self.file_label.setToolTip(path)
+        self._set_time_basis(True)
+        self._set_state("转换中", "#4c9aff")
+        self.status_label.setText("正在解析 RTF 日志…")
+        self.search_edit.clear()
+        self.time_start.clear()
+        self.time_end.clear()
+        self.time_error.setVisible(False)
+        self.close_drawer()
+        self._clear_view()
+        self.search_btn.setEnabled(False)
+        self.progress.setRange(0, 0)
+        self.progress.setVisible(True)
+        seq = self._open_seq
+        worker = RtfConvertWorker(path, self)
+        self.rtf_worker = worker
+        worker.done.connect(lambda doc, s=seq: self._on_rtf_converted(doc, s))
+        worker.failed.connect(lambda msg, s=seq: self._on_rtf_failed(msg, s))
+        worker.start()
+
+    def _on_rtf_converted(self, doc, seq: int):
+        if seq != self._open_seq:
+            discard_document(doc)
+            return
+        self.rtf_worker = None
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.search_btn.setEnabled(True)
+        self.source = LogSource(
+            doc.text_path,
+            display_path=doc.original_path,
+            display_size=doc.original_size,
+            start_date=doc.start_date,
+            cleanup_path=doc.text_path,
+            source_format="rtf",
+        )
+        self.time_start.setBaseDate(self.source.start_date)
+        self.time_end.setBaseDate(self.source.start_date)
+        self.last_dir = os.path.dirname(doc.original_path) or self.last_dir
+        self.profile = profile_for_path(doc.original_path)
+        self.defs, _ = load_profile(self.profile)
+        self.profile_combo.blockSignals(True)
+        self.profile_combo.setCurrentIndex(max(0, self.profile_combo.findData(self.profile)))
+        self.profile_combo.blockSignals(False)
+        self._pending_path = doc.original_path
+        self._pending_size = doc.original_size
+        self._detected_state = ("finished", "RTF 日志")
+        self.mode_combo.blockSignals(True)
+        self.mode_combo.setCurrentIndex(1)
+        self.mode_combo.blockSignals(False)
+        self._set_time_basis(True)
+        self._refresh_file_label()
+        self.status_label.setText(
+            f"RTF 日志已解析：{doc.line_count:,} 行，{doc.timestamp_count:,} 条时间前缀；"
+            f"日期 {doc.start_date.isoformat()}（{doc.date_source}）"
+        )
+        self._start_scan()
+
+    def _on_rtf_failed(self, msg: str, seq: int):
+        if seq != self._open_seq:
+            return
+        self.rtf_worker = None
+        self.progress.setRange(0, 100)
+        self.progress.setVisible(False)
+        self.search_btn.setEnabled(True)
+        self._set_state("错误", "#e05a5a")
+        self.status_label.setText("RTF 解析失败")
+        self._warn("RTF 解析失败", msg)
 
     def _finish_probe(self):
         if not self.source or not self._pending_path:
@@ -1401,7 +1517,7 @@ class MainWindow(QMainWindow):
         )
         if not path:
             return
-        lines = ["# 串口日志回放统计事件统计", "", f"- 文件：`{self.source.path if self.source else ''}`"]
+        lines = ["# 串口日志回放统计事件统计", "", f"- 文件：`{self.source.display_path if self.source else ''}`"]
         for ev in self.snapshot.get("events", []):
             if not ev.get("enabled", True):
                 continue

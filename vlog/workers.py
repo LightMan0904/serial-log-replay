@@ -6,10 +6,26 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from .eventdefs import EventDef
+from .rtf import convert_rtf
 from .rules import RuleSet
 from .scan_v2 import ScanResult, scan_dynamic
 from .search import Query, search_source
 from .source import LogSource
+
+
+class RtfConvertWorker(QThread):
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, path: str, parent=None):
+        super().__init__(parent)
+        self.path = path
+
+    def run(self):
+        try:
+            self.done.emit(convert_rtf(self.path))
+        except Exception as e:
+            self.failed.emit(f"{type(e).__name__}: {e}")
 
 
 class ScanV2Worker(QThread):

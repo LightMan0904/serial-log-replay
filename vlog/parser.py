@@ -28,6 +28,9 @@ PC_COMPACT_RE = re.compile(
 )
 PC_EPOCH_RE = re.compile(rb"^\[(\d{10})(?:\.(\d{1,6}))?\]")
 PC_EPOCH_MS_RE = re.compile(rb"^\[(\d{13})\]")
+# RTF-wrapped serial logs often prefix each physical line with the capture
+# channel and a wall-clock time, e.g. "串4 12:02:40 ...".
+RTF_LINE_RE = re.compile(rb"^\xe4\xb8\xb2(\d+)\s+(\d{1,2}):(\d{2}):(\d{2})(?:\s|$)")
 # Device date/time inside the line (may be followed by junk/split text).
 DEV_RE = re.compile(rb"(20\d{2})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})")
 DEV_COMPACT_RE = re.compile(rb"(20\d{2})(\d{2})(\d{2})[_ T](\d{2}):(\d{2}):(\d{2})")
@@ -253,6 +256,14 @@ def parse_pc_prefix(
         pc = _epoch_ms(sec, ms)
         tracker.last_pc_ms = pc
         return pc, decode_bytes(b[: m.end()]), "epoch", m.end()
+    m = RTF_LINE_RE.match(b)
+    if m:
+        tod_ms = (
+            int(m.group(2)) * 3_600_000
+            + int(m.group(3)) * 60_000
+            + int(m.group(4)) * 1_000
+        )
+        return tracker.track(tod_ms), decode_bytes(b[: m.end()]), "rtf", m.end()
     return None, "", "", 0
 
 

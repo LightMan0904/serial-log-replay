@@ -71,7 +71,10 @@ def _selftest(path: str) -> int:
         if time.time() - started > 60:
             finish()
             return
-        if win.state_label.text() == "检测中":
+        if win.state_label.text() in ("检测中", "转换中", "扫描中", "搜索中"):
+            return
+        rtf_worker = getattr(win, "rtf_worker", None)
+        if rtf_worker is not None and rtf_worker.isRunning():
             return
         worker = win.scan_worker
         if worker is not None and worker.isRunning():

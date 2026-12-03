@@ -144,10 +144,25 @@ class LogSource:
     mmap so a growing file never leaves a stale mapping behind.
     """
 
-    def __init__(self, path: str):
+    def __init__(
+        self,
+        path: str,
+        *,
+        display_path: Optional[str] = None,
+        display_size: Optional[int] = None,
+        start_date=None,
+        cleanup_path: Optional[str] = None,
+        source_format: str = "text",
+    ):
         self.path = path
+        self.display_path = display_path or path
+        self.source_format = source_format
         self.probe = probe_file(path)
-        self.start_date = self.probe.start_date
+        self.start_date = start_date or self.probe.start_date
+        self.display_size = (
+            int(display_size) if display_size is not None else self.probe.size
+        )
+        self._cleanup_path = cleanup_path
         self._fh = None
         self._size = self.probe.size
         self._tail_pos = 0
@@ -161,6 +176,12 @@ class LogSource:
             except Exception:
                 pass
             self._fh = None
+        if self._cleanup_path:
+            try:
+                os.remove(self._cleanup_path)
+            except OSError:
+                pass
+            self._cleanup_path = None
 
     @property
     def size(self) -> int:

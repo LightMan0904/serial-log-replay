@@ -310,6 +310,12 @@ def _time_filter(p, start, end, clock, keep_unknown):
     """Return (ok, estimated_dev_sec, note)."""
     if start is None and end is None:
         return True, None, ""
+    if p.pc_kind == "rtf" and p.pc_ms:
+        # RTF-wrapped serial logs carry wall-clock PC time as the only
+        # timestamp; their filter basis is PC time, not device time.
+        ts = p.pc_ms // 1000
+        ok = (start is None or ts >= start) and (end is None or ts <= end)
+        return ok, None, ""
     if p.dev_valid and p.dev_sec:
         ok = (start is None or p.dev_sec >= start) and (end is None or p.dev_sec <= end)
         return ok, None, ""
