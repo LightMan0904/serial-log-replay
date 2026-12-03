@@ -165,6 +165,61 @@ QFrame#detailRestoreBar QLabel#restoreHint {{
     font-size: 11px;
 }}
 QDialog#noticeDialog {{ background: {c['panel']}; }}
+QDialog#snippetPopup {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 7px;
+}}
+QLabel#snippetTitle {{ color: {c['text']}; font-size: 13px; font-weight: 600; }}
+QListWidget#snippetList {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 5px;
+    padding: 3px;
+}}
+QListWidget#snippetList::item {{ padding: 6px 8px; border-radius: 4px; }}
+QListWidget#snippetList::item:hover {{ background: {c['panel2']}; }}
+QListWidget#snippetList::item:selected {{ background: {c['sel']}; color: {c['accent']}; }}
+
+QFrame#reminderToast {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 8px;
+}}
+QLabel#reminderTitle {{ color: {c['text']}; font-size: 13px; font-weight: 600; }}
+QLabel#reminderBody {{ color: {c['text']}; font-size: 12px; }}
+QLabel#reminderMeta {{ color: {c['muted']}; font-size: 10px; }}
+QToolButton#reminderClose {{
+    background: transparent;
+    border: none;
+    color: {c['muted']};
+    font-size: 15px;
+    padding: 0 4px;
+}}
+QToolButton#reminderClose:hover {{ color: {c['accent']}; }}
+QDialog#regexBuilderDialog {{ background: {c['bg']}; }}
+QGroupBox#regexBuilderGroup {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 6px;
+    margin-top: 10px;
+    padding-top: 8px;
+}}
+QPlainTextEdit#regexPattern, QPlainTextEdit#regexSample {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 5px;
+    color: {c['text']};
+}}
+QTextEdit#regexSample {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 5px;
+    color: {c['text']};
+    selection-background-color: {c['sel']};
+}}
+QLabel#regexError {{ color: {c['err']}; }}
+QLabel#regexCheat {{ color: {c['muted']}; font-size: 11px; }}
 QLabel#noticeTitle {{ font-size: 14px; font-weight: 600; }}
 QLabel#dialogSuccess {{ color: {c['ok']}; font-size: 24px; font-weight: 700; }}
 QLabel#dialogError {{ color: {c['err']}; font-size: 24px; font-weight: 700; }}

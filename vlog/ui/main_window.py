@@ -81,6 +81,9 @@ from .event_panel import EventDrawer, EventPanel
 from .labels import level_label, seconds
 from .menu_button import TextMenuButton
 from .models import HitModel
+from .regex_builder import RegexBuilderDialog, SearchLineEdit
+from .reminder import ReminderManager
+from .snippet_popup import SnippetPopover
 from .theme import qss
 from .wheel import AutoScrollWheelFilter, ShiftWheelFilter
 
@@ -143,7 +146,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 0.6.0")
+        self.setWindowTitle("串口日志回放统计  版本 0.7.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -196,6 +199,9 @@ class MainWindow(QMainWindow):
         self._center_pending = False
 
         self._build_ui()
+        self.reminder_manager = ReminderManager(self)
+        self.reminder_manager.activated.connect(self._on_reminder_activated)
+        self._notify_counts: dict[str, int] = {}
         self._apply_theme()
         self._restore_or_center()
         QApplication.instance().installEventFilter(self)
@@ -277,11 +283,16 @@ class MainWindow(QMainWindow):
         self.search_bar.setObjectName("searchBar")
         search = QHBoxLayout(self.search_bar)
         search.setContentsMargins(8, 5, 8, 5)
-        self.search_edit = QLineEdit()
+        self.search_edit = SearchLineEdit()
         self.search_edit.setPlaceholderText(
             "关键词：空格=并且，| = 或者，-排除，/正则/；空回车=显示全部日志"
         )
         self.search_edit.returnPressed.connect(self.on_search)
+        self.search_edit.regex_builder_requested.connect(self._open_regex_builder)
+        self.snippet_btn = QToolButton()
+        self.snippet_btn.setText("常用")
+        self.snippet_btn.setToolTip("常用过滤词暂存中转站")
+        self.snippet_btn.clicked.connect(self._show_snippets)
         self.scope_combo = QComboBox()
         self.scope_combo.addItems(["全部行", "仅事件"])
         self.level_combo = QComboBox()
@@ -313,6 +324,7 @@ class MainWindow(QMainWindow):
         self.search_btn = QPushButton("搜索 / 回车")
         self.search_btn.clicked.connect(self.on_search)
         search.addWidget(self.search_edit, 1)
+        search.addWidget(self.snippet_btn)
         search.addWidget(self.scope_combo)
         search.addWidget(self.level_combo)
         search.addWidget(self.aa_btn)
@@ -566,6 +578,8 @@ class MainWindow(QMainWindow):
         if self.all_model:
             self.all_model.set_dark(self.dark)
         self.theme_btn.setText("切换浅色" if self.dark else "切换深色")
+        if hasattr(self, "reminder_manager"):
+            self.reminder_manager.set_dark(self.dark)
 
     def _toggle_theme(self):
         self.dark = not self.dark
@@ -632,6 +646,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         self._stop_rtf()
         self._stop_all()
+        self.reminder_manager.close_all()
         try:
             QApplication.instance().removeEventFilter(self)
         except Exception:
@@ -841,6 +856,7 @@ class MainWindow(QMainWindow):
             return
         self._stop_all()
         self.live = False
+        self.reminder_manager.close_all()
         self._set_auto_scroll(False)
         self.scroll_btn.setEnabled(False)
         self.progress.setVisible(True)
@@ -912,6 +928,8 @@ class MainWindow(QMainWindow):
         self.tail_last_pc = None
         self._last_stats_ts = 0
         self.tail_timer.start(500)
+        self.reminder_manager.close_all()
+        self._reset_notify_counts()
         self.event_panel.update_snapshot(self.dyn.snapshot())
         self.scroll_btn.setEnabled(True)
         self._set_auto_scroll(True)
@@ -939,12 +957,64 @@ class MainWindow(QMainWindow):
         self.tail_last_pc = None
         self.event_panel.update_snapshot(self.dyn.snapshot())
         self.tail_timer.start(500)
+        self._reset_notify_counts()
         self.scroll_btn.setEnabled(True)
         self._set_auto_scroll(True)
         self._refresh_file_label()
         self._set_state("录制中", "#4caf72")
         self.status_label.setText("实时跟随：从本次回车时刻开始显示")
         self.count_label.setText("实时 0 行")
+
+    def _reset_notify_counts(self):
+        self._notify_counts = {
+            ed.id: (self.dyn.counts.get(ed.id, 0) if self.dyn else 0)
+            for ed in self.defs
+        }
+
+    def _check_event_notifications(self):
+        if not self.live or self.dyn is None:
+            return
+        for ed in self.defs:
+            count = self.dyn.counts.get(ed.id, 0)
+            previous = self._notify_counts.get(ed.id, 0)
+            if count <= previous:
+                continue
+            self._notify_counts[ed.id] = count
+            if not ed.notify_enabled:
+                continue
+            hits = self.dyn.hits.get(ed.id, [])
+            hit = hits[-1] if hits else None
+            when = fmt_pc(hit.pc_ms) if hit is not None and hit.pc_ms else ""
+            message = self._format_notify_message(ed, count, when)
+            self.reminder_manager.notify(
+                ed.id,
+                ed.title,
+                message,
+                count,
+                when,
+                ed.notify_persistent,
+                ed.notify_duration_s,
+            )
+
+    @staticmethod
+    def _format_notify_message(ed, count: int, when: str) -> str:
+        template = (ed.notify_message or "").strip()
+        if not template:
+            return f"事件「{ed.title}」已触发，第 {count} 次"
+        return (
+            template.replace("{事件}", ed.title)
+            .replace("{次数}", str(count))
+            .replace("{时间}", when or "-")
+        )
+
+    def _on_reminder_activated(self, event_id: str):
+        try:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        except Exception:
+            pass
+        self.on_event_selected(event_id)
 
     def _tail_tick(self):
         if not self.source or self.index is None or self.dyn is None:
@@ -996,6 +1066,7 @@ class MainWindow(QMainWindow):
             if self.current_query is None
             else f"命中 {self.hit_model.rowCount():,}"
         )
+        self._check_event_notifications()
         if self._auto_scroll:
             QTimer.singleShot(0, self._scroll_to_bottom)
         now = time.time()
@@ -1064,6 +1135,41 @@ class MainWindow(QMainWindow):
         if start is not None and end is not None and end < start:
             end += 86400
         return start, end, True
+
+    def _show_snippets(self):
+        old = getattr(self, "_snippet_popup", None)
+        if old is not None:
+            try:
+                old.close()
+            except RuntimeError:
+                pass
+        popup = SnippetPopover(self.search_edit.text(), self)
+        popup.insert_requested.connect(self._insert_snippet)
+        self._snippet_popup = popup
+        popup.show_at(self.snippet_btn)
+
+    def _insert_snippet(self, text: str, replace: bool):
+        text = (text or "").strip()
+        if not text:
+            return
+        current = self.search_edit.text().strip()
+        if replace or not current:
+            self.search_edit.setText(text)
+        else:
+            self.search_edit.setText(current + " " + text)
+        self.search_edit.setFocus()
+
+    def _open_regex_builder(self):
+        dlg = RegexBuilderDialog(self)
+        dlg.insert_requested.connect(self._insert_regex)
+        dlg.exec()
+
+    def _insert_regex(self, pattern: str):
+        pattern = (pattern or "").strip()
+        if not pattern:
+            return
+        self.search_edit.setText("/" + pattern.replace("/", r"\/") + "/")
+        self.search_edit.setFocus()
 
     def on_search(self):
         if not self.source:

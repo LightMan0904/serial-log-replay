@@ -111,6 +111,17 @@ class EventEditorDialog(QDialog):
         self.case = QCheckBox("区分大小写")
         self.enabled = QCheckBox("启用该事件")
         self.enabled.setChecked(True)
+        self.notify = QCheckBox("开启事件提醒")
+        self.notify_message = QLineEdit()
+        self.notify_message.setPlaceholderText(
+            "自定义提醒内容，可留空；支持 {事件}、{次数}、{时间}"
+        )
+        self.notify_message.setMaxLength(500)
+        self.notify_duration = QSpinBox()
+        self.notify_duration.setRange(1, 3600)
+        self.notify_duration.setValue(8)
+        self.notify_duration.setSuffix(" 秒")
+        self.notify_persistent = QCheckBox("常显（不自动关闭）")
 
         def hint(text: str) -> QLabel:
             lb = QLabel(text)
@@ -167,6 +178,24 @@ class EventEditorDialog(QDialog):
             hint("仅网络中断推断使用。同一目标地址两次网络探测间隔超过此秒数，判定为中断。"),
         )
 
+        notify_box = QGroupBox("提醒设置")
+        notify_form = QFormLayout(notify_box)
+        notify_form.setLabelAlignment(Qt.AlignRight | Qt.AlignTop)
+        notify_form.setHorizontalSpacing(10)
+        notify_form.setVerticalSpacing(4)
+        notify_form.addRow("", self.notify)
+        notify_form.addRow("提醒内容", self.notify_message)
+        notify_form.addRow(
+            "",
+            hint("留空时显示默认“事件已触发”；支持 {事件}、{次数}、{时间}。"),
+        )
+        notify_form.addRow("显示时长", self.notify_duration)
+        notify_form.addRow("", self.notify_persistent)
+        notify_form.addRow(
+            "",
+            hint("仅实时跟随触发提醒；开放实时日志时生效。常显提醒需手动关闭。"),
+        )
+
         self.preview = QLabel("")
         self.preview.setObjectName("xparamPreview")
         self.preview.setWordWrap(True)
@@ -182,6 +211,7 @@ class EventEditorDialog(QDialog):
         right_layout.setSpacing(8)
         right_layout.addWidget(match_box)
         right_layout.addWidget(infer_box)
+        right_layout.addWidget(notify_box)
         right_layout.addWidget(self.error_label)
         right_layout.addStretch(1)
         self.right_scroll = QScrollArea()
@@ -230,21 +260,22 @@ class EventEditorDialog(QDialog):
         self.save_btn.clicked.connect(self._save)
         self.cancel_btn.clicked.connect(self.reject)
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.notify.toggled.connect(self._update_notify_controls)
+        self.notify_persistent.toggled.connect(self._update_notify_controls)
         self.keywords.textChanged.connect(self._update_preview)
         self.params.textChanged.connect(self._update_preview)
         self.title.textChanged.connect(self._update_preview)
 
         self._reload()
         self._mode_changed()
+        self._update_notify_controls()
 
     # ------------------------------------------------------------------
     def _reload(self):
         self._loading = True
         self.list.clear()
         for e in self.events:
-            item = QListWidgetItem(
-                f"{e.title}\n{mode_label(e.mode)} · {'已启用' if e.enabled else '已停用'}"
-            )
+            item = QListWidgetItem(self._item_text(e))
             item.setData(Qt.UserRole, e.id)
             item.setSizeHint(QSize(280, 52))
             item.setToolTip(e.title)
@@ -253,6 +284,12 @@ class EventEditorDialog(QDialog):
         self._last_row = -1
         if self.events:
             self.list.setCurrentRow(0)
+
+    def _item_text(self, e: EventDef) -> str:
+        status = "已启用" if e.enabled else "已停用"
+        if e.notify_enabled:
+            status += " · 提醒开"
+        return f"{e.title}\n{mode_label(e.mode)} · {status}"
 
     def _current(self):
         i = self.list.currentRow()
@@ -280,8 +317,13 @@ class EventEditorDialog(QDialog):
         self.dedupe.setValue(e.dedupe_seconds)
         self.case.setChecked(e.case_sensitive)
         self.enabled.setChecked(e.enabled)
+        self.notify.setChecked(e.notify_enabled)
+        self.notify_message.setText(e.notify_message)
+        self.notify_duration.setValue(e.notify_duration_s)
+        self.notify_persistent.setChecked(e.notify_persistent)
         self._loading = False
         self._mode_changed()
+        self._update_notify_controls()
         self._update_preview()
 
     def _apply_row(self, idx):
@@ -304,17 +346,32 @@ class EventEditorDialog(QDialog):
         e.dedupe_seconds = self.dedupe.value()
         e.case_sensitive = self.case.isChecked()
         e.enabled = self.enabled.isChecked()
+        e.notify_enabled = self.notify.isChecked()
+        e.notify_message = self.notify_message.text().strip()
+        e.notify_duration_s = self.notify_duration.value()
+        e.notify_persistent = self.notify_persistent.isChecked()
         item = self.list.item(idx)
         if item:
-            item.setText(
-                f"{e.title}\n{mode_label(e.mode)} · {'已启用' if e.enabled else '已停用'}"
-            )
+            item.setText(self._item_text(e))
             item.setToolTip(e.title)
 
     def _apply_current(self):
         self._apply_row(self.list.currentRow())
 
     # ------------------------------------------------------------------
+    def _update_notify_controls(self, _checked=None):
+        if not hasattr(self, "notify"):
+            return
+        enabled = self.notify.isChecked()
+        persistent = self.notify_persistent.isChecked()
+        self.notify_message.setEnabled(enabled)
+        self.notify_persistent.setEnabled(enabled)
+        self.notify_duration.setEnabled(enabled and not persistent)
+        if enabled and persistent:
+            self.notify_duration.setToolTip("常显提醒不会自动关闭，忽略显示时长。")
+        else:
+            self.notify_duration.setToolTip("提醒自动消失的秒数。")
+
     def _mode_changed(self, _idx=None):
         mode = self.mode.currentData() or "keyword"
         is_run = mode == "run_end"

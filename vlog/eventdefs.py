@@ -61,6 +61,10 @@ class EventDef:
     start_keywords: list[str] = field(default_factory=list)
     builtin: bool = True
     color: str = ""
+    notify_enabled: bool = False
+    notify_message: str = ""
+    notify_duration_s: int = 8
+    notify_persistent: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -77,6 +81,10 @@ class EventDef:
             "start_keywords": list(self.start_keywords),
             "builtin": self.builtin,
             "color": self.color,
+            "notify_enabled": self.notify_enabled,
+            "notify_message": self.notify_message,
+            "notify_duration_s": self.notify_duration_s,
+            "notify_persistent": self.notify_persistent,
         }
 
     @classmethod
@@ -87,6 +95,10 @@ class EventDef:
         params = d.get("params") or d.get("param") or []
         if isinstance(params, str):
             params = [x.strip() for x in params.split(",") if x.strip()]
+        try:
+            duration = int(d.get("notify_duration_s", 8) or 8)
+        except (TypeError, ValueError):
+            duration = 8
         return cls(
             id=str(d.get("id") or d.get("标题") or d.get("title") or ""),
             title=str(d.get("title") or d.get("标题") or d.get("id") or ""),
@@ -100,6 +112,10 @@ class EventDef:
             gap_seconds=int(d.get("gap_seconds", 600) or 600),
             start_keywords=[str(x) for x in (d.get("start_keywords") or [])],
             builtin=bool(d.get("builtin", False)),
+            notify_enabled=bool(d.get("notify_enabled", False)),
+            notify_message=str(d.get("notify_message", "") or "")[:500],
+            notify_duration_s=max(1, min(3600, duration)),
+            notify_persistent=bool(d.get("notify_persistent", False)),
         )
 
     def matches_keyword(self, text: str, lower: str) -> Optional[tuple[str, str]]:
@@ -142,6 +158,11 @@ class EventDef:
         """Return a Chinese validation error, or None."""
         if not self.title.strip():
             return "标题不能为空。"
+        if self.notify_enabled:
+            if len(self.notify_message) > 500:
+                return "提醒内容不能超过 500 个字符。"
+            if not (1 <= self.notify_duration_s <= 3600):
+                return "提醒显示时长必须在 1–3600 秒之间。"
         if self.mode == "keyword":
             if not self.keywords:
                 return "关键词匹配模式至少需要一个关键词。"
@@ -346,6 +367,10 @@ def export_compact(events: list[EventDef]) -> list[dict]:
             "kind": e.kind,
             "gap_seconds": e.gap_seconds,
             "start_keywords": list(e.start_keywords),
+            "notify_enabled": e.notify_enabled,
+            "notify_message": e.notify_message,
+            "notify_duration_s": e.notify_duration_s,
+            "notify_persistent": e.notify_persistent,
         }
         out.append(item)
     return out
