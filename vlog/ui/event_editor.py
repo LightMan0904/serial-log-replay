@@ -35,7 +35,9 @@ from ..eventdefs import (
     has_placeholder,
     import_compact,
 )
-from .dialogs import NoticeDialog
+from .dialogs import ConfirmDialog, NoticeDialog
+from .event_list import EventListWidget
+from .focus_wheel import FocusWheelComboBox, FocusWheelSpinBox
 from .labels import KIND_ITEMS, MODE_HINTS, MODE_ITEMS, kind_label, mode_label
 
 
@@ -60,14 +62,15 @@ class EventEditorDialog(QDialog):
         self.setMinimumSize(860, 600)
 
         # ---- left event list -------------------------------------------
-        self.list = QListWidget()
+        self.list = EventListWidget()
         self.list.setFixedWidth(300)
         self.list.setSpacing(3)
         self.list.setWordWrap(True)
         self.list.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        self.list.setObjectName("eventConfigList")
         self.list.currentRowChanged.connect(self._load_row)
+        self.list.drag_started.connect(self._apply_current)
+        self.list.order_changed.connect(self._on_list_reordered)
         self.list.setMinimumHeight(320)
 
         left_title = QLabel("事件列表")
@@ -91,13 +94,13 @@ class EventEditorDialog(QDialog):
         self.keywords.setPlaceholderText("多个关键词用 | 分隔，例如：日志关键词[xParam]")
         self.params = QLineEdit()
         self.params.setPlaceholderText("xParam 的实际值，用逗号分隔")
-        self.mode = QComboBox()
+        self.mode = FocusWheelComboBox()
         for value, label in MODE_ITEMS:
             self.mode.addItem(label, value)
-        self.kind = QComboBox()
+        self.kind = FocusWheelComboBox()
         for value, label in KIND_ITEMS:
             self.kind.addItem(label, value)
-        self.gap = QSpinBox()
+        self.gap = FocusWheelSpinBox()
         self.gap.setRange(1, 86400)
         self.gap.setValue(600)
         self.gap.setSuffix(" 秒")
@@ -105,7 +108,7 @@ class EventEditorDialog(QDialog):
         self.start_keywords.setPlaceholderText(
             "仅运行结束推断使用，例如：启动日志中的固定文字"
         )
-        self.dedupe = QSpinBox()
+        self.dedupe = FocusWheelSpinBox()
         self.dedupe.setRange(0, 86400)
         self.dedupe.setSuffix(" 秒")
         self.case = QCheckBox("区分大小写")
@@ -117,7 +120,7 @@ class EventEditorDialog(QDialog):
             "自定义提醒内容，可留空；支持 {事件}、{次数}、{时间}"
         )
         self.notify_message.setMaxLength(500)
-        self.notify_duration = QSpinBox()
+        self.notify_duration = FocusWheelSpinBox()
         self.notify_duration.setRange(1, 3600)
         self.notify_duration.setValue(8)
         self.notify_duration.setSuffix(" 秒")
@@ -271,7 +274,7 @@ class EventEditorDialog(QDialog):
         self._update_notify_controls()
 
     # ------------------------------------------------------------------
-    def _reload(self):
+    def _reload(self, select_row=None):
         self._loading = True
         self.list.clear()
         for e in self.events:
@@ -282,8 +285,39 @@ class EventEditorDialog(QDialog):
             self.list.addItem(item)
         self._loading = False
         self._last_row = -1
-        if self.events:
-            self.list.setCurrentRow(0)
+        has_events = bool(self.events)
+        self.right_scroll.setEnabled(has_events)
+        self.save_btn.setEnabled(has_events)
+        self.del_btn.setEnabled(has_events)
+        if has_events:
+            if select_row is None:
+                target = 0
+            else:
+                target = max(0, min(int(select_row), len(self.events) - 1))
+            self.list.setCurrentRow(target)
+        else:
+            self._clear_form()
+
+    def _clear_form(self):
+        self._loading = True
+        self.title.clear()
+        self.keywords.clear()
+        self.params.clear()
+        self.mode.setCurrentIndex(0)
+        self.kind.setCurrentIndex(0)
+        self.gap.setValue(600)
+        self.start_keywords.clear()
+        self.dedupe.setValue(0)
+        self.case.setChecked(False)
+        self.enabled.setChecked(True)
+        self.notify.setChecked(False)
+        self.notify_message.clear()
+        self.notify_duration.setValue(8)
+        self.notify_persistent.setChecked(False)
+        self.preview.clear()
+        self.error_label.setVisible(False)
+        self._loading = False
+        self._update_notify_controls()
 
     def _item_text(self, e: EventDef) -> str:
         status = "已启用" if e.enabled else "已停用"
@@ -296,6 +330,24 @@ class EventEditorDialog(QDialog):
         if 0 <= i < len(self.events):
             return self.events[i]
         return None
+
+    def _on_list_reordered(self):
+        ids = [self.list.item(i).data(Qt.UserRole) for i in range(self.list.count())]
+        by_id = {e.id: e for e in self.events}
+        if len(ids) != len(self.events) or any(i not in by_id for i in ids):
+            return
+        self.events = [by_id[i] for i in ids]
+        current_item = self.list.currentItem()
+        selected_id = current_item.data(Qt.UserRole) if current_item else None
+        if selected_id in by_id:
+            row = ids.index(selected_id)
+        else:
+            row = max(0, self.list.currentRow())
+        self._last_row = -1
+        self.list.blockSignals(True)
+        self.list.setCurrentRow(row)
+        self.list.blockSignals(False)
+        self._load_row(row)
 
     def _load_row(self, row):
         if self._loading or not (0 <= row < len(self.events)):
@@ -452,18 +504,27 @@ class EventEditorDialog(QDialog):
                 builtin=False,
             )
         )
-        self._reload()
-        self.list.setCurrentRow(len(self.events) - 1)
+        self._reload(len(self.events) - 1)
 
     def _delete(self):
         i = self.list.currentRow()
-        if 0 <= i < len(self.events):
-            self.events.pop(i)
-            self._reload()
+        if not (0 <= i < len(self.events)):
+            return
+        event = self.events[i]
+        if not ConfirmDialog.ask(
+            self,
+            "删除事件",
+            f"确认删除事件「{event.title}」吗？\n删除后需要保存配置才会生效。",
+            "删除",
+        ):
+            return
+        self.events.pop(i)
+        target = i if i < len(self.events) else len(self.events) - 1
+        self._reload(select_row=target)
 
     def _reset(self):
         self.events = default_events(self.profile)
-        self._reload()
+        self._reload(select_row=0)
 
     def _import(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -477,7 +538,7 @@ class EventEditorDialog(QDialog):
             imported = import_compact(data)
             if imported:
                 self.events = imported
-                self._reload()
+                self._reload(select_row=0)
         except Exception as exc:
             self.error_label.setText(f"导入失败：{exc}")
             self.error_label.setVisible(True)
