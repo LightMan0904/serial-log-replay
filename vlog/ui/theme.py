@@ -197,6 +197,25 @@ QToolButton#reminderClose {{
     padding: 0 4px;
 }}
 QToolButton#reminderClose:hover {{ color: {c['accent']}; }}
+QDialog#quickNotesPanel {{ background: {c['panel']}; }}
+QTableWidget#quickNotesTable {{
+    background: {c['panel']};
+    alternate-background-color: {c['panel2']};
+    border: 1px solid {c['border']};
+    gridline-color: {c['border']};
+    color: {c['text']};
+}}
+QTableWidget#quickNotesTable::item:selected {{
+    background: {c['sel']};
+    color: {c['accent']};
+}}
+QHeaderView::section {{
+    background: {c['panel2']};
+    color: {c['text']};
+    border: 1px solid {c['border']};
+    padding: 3px;
+}}
+
 QDialog#regexBuilderDialog {{ background: {c['bg']}; }}
 QGroupBox#regexBuilderGroup {{
     background: {c['panel']};

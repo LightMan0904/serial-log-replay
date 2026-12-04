@@ -43,11 +43,11 @@ class ShiftWheelFilter(QObject):
 
 
 class AutoScrollWheelFilter(QObject):
-    """Stop live auto-follow on any wheel event in the main log viewport.
+    """Stop live auto-follow on a scrolling wheel event.
 
-    The event is deliberately not consumed: after stopping auto-scroll the
-    normal vertical wheel handling (or ShiftWheelFilter horizontal handling)
-    should still scroll the table.
+    Ctrl+wheel is reserved for zooming and must not pause live following.
+    The event is deliberately not consumed: normal vertical or Shift+wheel
+    handling still applies.
     """
 
     def __init__(self, callback, parent=None):
@@ -55,7 +55,33 @@ class AutoScrollWheelFilter(QObject):
         self.callback = callback
 
     def eventFilter(self, obj, event):
-        if event.type() == QEvent.Wheel:
+        if event.type() == QEvent.Wheel and not (
+            event.modifiers() & Qt.ControlModifier
+        ):
             self.callback()
         return False
+
+
+class ZoomWheelFilter(QObject):
+    """Consume Ctrl+wheel and report a zoom step (-1 / +1)."""
+
+    def __init__(self, callback, parent=None):
+        super().__init__(parent)
+        self.callback = callback
+
+    def eventFilter(self, obj, event):
+        if event.type() != QEvent.Wheel:
+            return False
+        if not (event.modifiers() & Qt.ControlModifier):
+            return False
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if not delta:
+            pixel = event.pixelDelta()
+            delta = pixel.y() or pixel.x()
+        if not delta:
+            return True
+        self.callback(1 if delta > 0 else -1)
+        event.accept()
+        return True
+
 

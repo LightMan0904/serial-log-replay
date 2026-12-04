@@ -66,6 +66,7 @@ from ..eventdefs import (
 )
 from ..lineindex import LineIndex
 from ..parser import PCDateTracker, decode_bytes, fmt_dev, fmt_pc, parse_line
+from ..quick_notes import QuickNote, QuickNoteStore
 from ..resources import resource_path
 from ..rtf import discard_document
 from ..rules import default_rules_path, load_rules
@@ -76,16 +77,18 @@ from ..workers import RtfConvertWorker, ScanV2Worker, SearchWorker
 from .all_lines import AllLinesModel
 from .datetime_field import DateTimeField
 from .dialogs import ConfirmDialog, ExportProgressDialog, NoticeDialog
+from .detail_text import DetailTextEdit
 from .event_editor import EventEditorDialog
 from .event_panel import EventDrawer, EventPanel
 from .labels import level_label, seconds
 from .menu_button import TextMenuButton
 from .models import HitModel
+from .quick_notes import QuickNotesPanel
 from .regex_builder import RegexBuilderDialog, SearchLineEdit
 from .reminder import ReminderManager
 from .snippet_popup import SnippetPopover
 from .theme import qss
-from .wheel import AutoScrollWheelFilter, ShiftWheelFilter
+from .wheel import AutoScrollWheelFilter, ShiftWheelFilter, ZoomWheelFilter
 
 TIME_FORMATS = (
     "%Y-%m-%d %H:%M:%S",
@@ -146,7 +149,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 0.8.0")
+        self.setWindowTitle("串口日志回放统计  版本 0.9.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -191,6 +194,13 @@ class MainWindow(QMainWindow):
         self._detail_saved_sizes: list[int] = [620, 180]
         self._context_raw: list[str] = []
         self._context_index = -1
+        self._detail_first_line_no = 1
+        self._detail_offsets: list[int] = []
+        self._main_zoom = 1.0
+        self._detail_zoom = 1.0
+        self._main_base_font = 9
+        self._main_base_row = 23
+        self._detail_base_font = 9
         self._live_time_start = None
         self._live_time_end = None
         self._live_keep_unknown = True
@@ -199,6 +209,9 @@ class MainWindow(QMainWindow):
         self._center_pending = False
 
         self._build_ui()
+        self.quick_notes = QuickNoteStore(self)
+        self.quick_panel = QuickNotesPanel(self.quick_notes, self)
+        self.quick_notes.changed.connect(self._update_quick_note_button)
         self.reminder_manager = ReminderManager(self)
         self.reminder_manager.activated.connect(self._on_reminder_activated)
         self._notify_counts: dict[str, int] = {}
@@ -357,8 +370,10 @@ class MainWindow(QMainWindow):
         self.table.setWordWrap(False)
         self.table.setTextElideMode(Qt.ElideNone)
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._table_context_menu)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(23)
         self.table.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
@@ -374,6 +389,8 @@ class MainWindow(QMainWindow):
         self.table.viewport().installEventFilter(self._table_wheel)
         self._auto_scroll_wheel = AutoScrollWheelFilter(self._on_main_content_wheel, self)
         self.table.viewport().installEventFilter(self._auto_scroll_wheel)
+        self._table_zoom_wheel = ZoomWheelFilter(self._on_main_zoom_wheel, self)
+        self.table.viewport().installEventFilter(self._table_zoom_wheel)
         self.table.verticalScrollBar().sliderPressed.connect(self._on_manual_scroll)
         self.table.verticalScrollBar().actionTriggered.connect(
             self._on_manual_scroll_action
@@ -394,8 +411,13 @@ class MainWindow(QMainWindow):
         self.copy_btn.clicked.connect(self.copy_current)
         self.copy_ctx_btn = QPushButton("复制上下文")
         self.copy_ctx_btn.clicked.connect(self.copy_context)
+        self.detail_zoom_btn = QToolButton()
+        self.detail_zoom_btn.setText("缩放 100%")
+        self.detail_zoom_btn.setToolTip("点击恢复详情 100%；也可 Ctrl+滚轮缩放")
+        self.detail_zoom_btn.clicked.connect(self._reset_detail_zoom)
         close_btn = QPushButton("收起")
         close_btn.clicked.connect(self._collapse_detail)
+        bar.addWidget(self.detail_zoom_btn)
         bar.addWidget(self.copy_btn)
         bar.addWidget(self.copy_ctx_btn)
         bar.addWidget(close_btn)
@@ -415,9 +437,10 @@ class MainWindow(QMainWindow):
         self._pulse_anim.setKeyValueAt(0.72, 1.0)
         self._pulse_anim.setKeyValueAt(1.0, 0.0)
         dl.addWidget(self.detail_pulse)
-        self.detail_box = QPlainTextEdit()
+        self.detail_box = DetailTextEdit()
         self.detail_box.setObjectName("detailText")
         self.detail_box.setReadOnly(True)
+        self.detail_box.add_notes_requested.connect(self._add_detail_notes_to_quick_notes)
         self.detail_box.setFont(QFont("Consolas", 9))
         self.detail_box.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.detail_box.setMaximumBlockCount(3000)
@@ -430,6 +453,8 @@ class MainWindow(QMainWindow):
         self.left_split.setSizes([620, 180])
         self._detail_wheel = ShiftWheelFilter(self.detail_box, self)
         self.detail_box.viewport().installEventFilter(self._detail_wheel)
+        self._detail_zoom_wheel = ZoomWheelFilter(self._on_detail_zoom_wheel, self)
+        self.detail_box.viewport().installEventFilter(self._detail_zoom_wheel)
 
         self.detail_restore = DetailRestoreBar()
         self.detail_restore.setVisible(False)
@@ -475,7 +500,17 @@ class MainWindow(QMainWindow):
         self.stop_btn.setToolTip("停止当前的扫描或搜索")
         self.stop_btn.setVisible(False)
         self.stop_btn.clicked.connect(self.cancel_search)
+        self.main_zoom_btn = QToolButton()
+        self.main_zoom_btn.setText("主区 100%")
+        self.main_zoom_btn.setToolTip("点击恢复主区 100%；也可 Ctrl+滚轮缩放")
+        self.main_zoom_btn.clicked.connect(self._reset_main_zoom)
+        self.quick_note_btn = QToolButton()
+        self.quick_note_btn.setText("速记")
+        self.quick_note_btn.setToolTip("打开速记区")
+        self.quick_note_btn.clicked.connect(self._show_quick_notes)
         sb.addWidget(self.status_label, 1)
+        sb.addPermanentWidget(self.quick_note_btn)
+        sb.addPermanentWidget(self.main_zoom_btn)
         sb.addPermanentWidget(self.count_label)
         sb.addPermanentWidget(self.stop_btn)
         sb.addPermanentWidget(self.progress)
@@ -488,6 +523,8 @@ class MainWindow(QMainWindow):
             sc.activated.connect(fn)
         sc = QShortcut(QKeySequence("Ctrl+Shift+C"), self)
         sc.activated.connect(self.copy_context)
+        sc = QShortcut(QKeySequence("Ctrl+0"), self)
+        sc.activated.connect(self._reset_focused_zoom)
         sc = QShortcut(QKeySequence("Esc"), self)
         sc.activated.connect(self.cancel_search)
 
@@ -570,6 +607,55 @@ class MainWindow(QMainWindow):
             text += f"   RTF 日志 {self.source.start_date.isoformat()}"
         if self.file_label.text() != text:
             self.file_label.setText(text)
+
+    # ------------------------------------------------------------------
+    ZOOM_MIN = 0.7
+    ZOOM_MAX = 2.0
+    ZOOM_STEP = 0.1
+
+    def _on_main_zoom_wheel(self, step: int):
+        self._set_main_zoom(self._main_zoom + step * self.ZOOM_STEP)
+
+    def _on_detail_zoom_wheel(self, step: int):
+        self._set_detail_zoom(self._detail_zoom + step * self.ZOOM_STEP)
+
+    def _set_main_zoom(self, factor: float):
+        self._main_zoom = max(self.ZOOM_MIN, min(self.ZOOM_MAX, float(factor)))
+        font = QFont("Consolas")
+        font.setPointSizeF(self._main_base_font * self._main_zoom)
+        self.table.setFont(font)
+        self.table.horizontalHeader().setFont(font)
+        self.table.verticalHeader().setDefaultSectionSize(
+            max(16, round(self._main_base_row * self._main_zoom))
+        )
+        self.main_zoom_btn.setText(f"主区 {round(self._main_zoom * 100)}%")
+
+    def _set_detail_zoom(self, factor: float):
+        self._detail_zoom = max(self.ZOOM_MIN, min(self.ZOOM_MAX, float(factor)))
+        font = QFont("Consolas")
+        font.setPointSizeF(self._detail_base_font * self._detail_zoom)
+        self.detail_box.setFont(font)
+        self.detail_zoom_btn.setText(f"缩放 {round(self._detail_zoom * 100)}%")
+
+    def _reset_main_zoom(self):
+        self._set_main_zoom(1.0)
+
+    def _reset_detail_zoom(self):
+        self._set_detail_zoom(1.0)
+
+    def _reset_focused_zoom(self):
+        focus = QApplication.focusWidget()
+        if focus is self.detail_box or (
+            focus is not None and self.detail_box.isAncestorOf(focus)
+        ):
+            self._reset_detail_zoom()
+        elif focus is self.table or (
+            focus is not None and self.table.isAncestorOf(focus)
+        ):
+            self._reset_main_zoom()
+        else:
+            self._reset_main_zoom()
+            self._reset_detail_zoom()
 
     # ------------------------------------------------------------------
     def _apply_theme(self):
@@ -685,11 +771,13 @@ class MainWindow(QMainWindow):
         self._open_seq += 1
         probe = probe_file(path)
         if probe.kind == "rtf":
+            self._clear_quick_notes()
             self._open_rtf(path, probe)
             return
         if probe.kind in ("empty", "unknown"):
             self._warn("无法识别", "文件为空或不是可识别的串口文本日志。")
             return
+        self._clear_quick_notes()
         self._stop_rtf()
         self._stop_all()
         if self.source:
@@ -1301,6 +1389,120 @@ class MainWindow(QMainWindow):
         self.status_label.setText("已请求取消…")
 
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    def _table_context_menu(self, pos):
+        if not self.source:
+            return
+        index = self.table.indexAt(pos)
+        if not index.isValid():
+            return
+        selected = self.table.selectionModel().selectedRows()
+        if not any(idx.row() == index.row() for idx in selected):
+            self.table.clearSelection()
+            self.table.setCurrentIndex(index)
+            self.table.selectRow(index.row())
+            selected = [index]
+        rows = sorted({idx.row() for idx in selected})
+        menu = QMenu(self.table)
+        action = menu.addAction(f"加入速记（{len(rows)} 行）")
+        action.triggered.connect(
+            lambda _checked=False, rs=rows: self._add_table_rows_to_quick_notes(rs)
+        )
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    def _add_table_rows_to_quick_notes(self, rows: list[int]):
+        if not self.source:
+            return
+        notes: list[QuickNote] = []
+        model = self.table.model()
+        for row in rows:
+            try:
+                if model is self.all_model and self.index is not None:
+                    offset = self.index.offsets[row]
+                    line_no = row + 1
+                    pc_ms = self.index.pc(row)
+                    dev_sec = None
+                elif model is self.hit_model:
+                    hit = self.hit_model.hit_at(row)
+                    if hit is None:
+                        continue
+                    offset = hit.offset
+                    line_no = hit.line_no
+                    pc_ms = hit.pc_ms or None
+                    dev_sec = hit.dev_sec
+                else:
+                    continue
+                _off, raw = self.source.read_line_at(offset)
+                text = decode_bytes(raw).rstrip("\r\n")
+                notes.append(
+                    QuickNote(
+                        self.source.display_path,
+                        line_no,
+                        offset,
+                        text,
+                        pc_ms,
+                        dev_sec,
+                        "main",
+                    )
+                )
+            except Exception:
+                continue
+        self._finish_quick_notes(notes)
+
+    def _add_detail_notes_to_quick_notes(self, blocks: list[int]):
+        if not self.source:
+            return
+        notes: list[QuickNote] = []
+        for block in blocks:
+            if not (0 <= block < len(self._context_raw)):
+                continue
+            line_no = self._detail_first_line_no + block
+            offset = (
+                self._detail_offsets[block]
+                if block < len(self._detail_offsets)
+                else 0
+            )
+            pc_ms = None
+            if self.index is not None and 0 < line_no <= self.index.count:
+                pc_ms = self.index.pc(line_no - 1)
+            notes.append(
+                QuickNote(
+                    self.source.display_path,
+                    line_no,
+                    offset,
+                    self._context_raw[block],
+                    pc_ms,
+                    None,
+                    "detail",
+                )
+            )
+        self._finish_quick_notes(notes)
+
+    def _finish_quick_notes(self, notes: list[QuickNote]):
+        added = self.quick_notes.add_many(notes)
+        if added:
+            self.quick_panel.show_panel()
+            self.status_label.setText(
+                f"已加入速记 {added} 条，共 {self.quick_notes.count()} 条"
+            )
+        elif notes:
+            self.status_label.setText("这些行已经在速记区中")
+        self._update_quick_note_button()
+
+    def _update_quick_note_button(self):
+        count = self.quick_notes.count() if hasattr(self, "quick_notes") else 0
+        self.quick_note_btn.setText(f"速记 {count}" if count else "速记")
+        self.quick_note_btn.setToolTip(
+            f"打开速记区（{count} 条）" if count else "打开速记区"
+        )
+
+    def _show_quick_notes(self):
+        self.quick_panel.show_panel()
+
+    def _clear_quick_notes(self):
+        if hasattr(self, "quick_notes"):
+            self.quick_notes.clear()
+
     def _table_clicked(self, index: QModelIndex):
         if self._drawer_open:
             self.close_drawer()
@@ -1321,14 +1523,17 @@ class MainWindow(QMainWindow):
             self.status_label.setText(f"读取上下文失败：{e}")
             return
         self._context_raw = []
+        self._detail_offsets = []
         out = []
         start_no = max(1, line_no - idx)
-        for i, (_off, raw) in enumerate(lines):
+        for i, (off, raw) in enumerate(lines):
             text = decode_bytes(raw)
             self._context_raw.append(text)
+            self._detail_offsets.append(off)
             mark = ">>" if i == idx else "  "
             out.append(f"{mark}{start_no + i:>8}  {text}")
         self._context_index = idx
+        self._detail_first_line_no = start_no
         self.detail_box.setPlainText("\n".join(out))
         self.detail_label.setText(f"第 {line_no} 行（前后各 100 条，共 {len(lines)} 条）")
         self.detail.setVisible(True)
