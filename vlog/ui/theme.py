@@ -197,6 +197,28 @@ QToolButton#reminderClose {{
     padding: 0 4px;
 }}
 QToolButton#reminderClose:hover {{ color: {c['accent']}; }}
+QDialog#versionHistoryDialog {{ background: {c['panel']}; }}
+QListWidget#versionList {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 5px;
+    padding: 3px;
+}}
+QListWidget#versionList::item {{ padding: 7px 8px; border-radius: 4px; }}
+QListWidget#versionList::item:hover {{ background: {c['panel2']}; }}
+QListWidget#versionList::item:selected {{
+    background: {c['sel']};
+    color: {c['accent']};
+}}
+QLabel#versionCoreTitle {{ color: {c['text']}; font-size: 16px; font-weight: 600; }}
+QLabel#versionMeta {{ color: {c['muted']}; font-size: 11px; }}
+QTextBrowser#versionBody {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 5px;
+    color: {c['text']};
+}}
+
 QDialog#quickNotesPanel {{ background: {c['panel']}; }}
 QTableWidget#quickNotesTable {{
     background: {c['panel']};

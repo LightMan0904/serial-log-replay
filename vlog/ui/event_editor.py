@@ -42,7 +42,7 @@ from .labels import KIND_ITEMS, MODE_HINTS, MODE_ITEMS, kind_label, mode_label
 
 
 class EventEditorDialog(QDialog):
-    def __init__(self, events: list[EventDef], profile: str, parent=None):
+    def __init__(self, events: list[EventDef], profile: str, parent=None, initial_event_id: str = ""):
         super().__init__(parent)
         self.profile = profile
         self.profile_label = PROFILE_LABELS.get(profile, "事件方案")
@@ -50,6 +50,7 @@ class EventEditorDialog(QDialog):
         self.events = copy.deepcopy(events)
         self._loading = False
         self._last_row = -1
+        self._initial_event_id = initial_event_id or ""
 
         screen = QApplication.primaryScreen()
         if screen:
@@ -290,11 +291,21 @@ class EventEditorDialog(QDialog):
         self.save_btn.setEnabled(has_events)
         self.del_btn.setEnabled(has_events)
         if has_events:
-            if select_row is None:
-                target = 0
-            else:
+            if select_row is not None:
                 target = max(0, min(int(select_row), len(self.events) - 1))
+            elif self._initial_event_id:
+                target = 0
+                for i, event in enumerate(self.events):
+                    if event.id == self._initial_event_id:
+                        target = i
+                        break
+                self._initial_event_id = ""
+            else:
+                target = 0
             self.list.setCurrentRow(target)
+            item = self.list.item(target)
+            if item is not None:
+                self.list.scrollToItem(item)
         else:
             self._clear_form()
 

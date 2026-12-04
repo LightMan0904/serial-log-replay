@@ -88,6 +88,7 @@ from .regex_builder import RegexBuilderDialog, SearchLineEdit
 from .reminder import ReminderManager
 from .snippet_popup import SnippetPopover
 from .theme import qss
+from .version_history import VersionHistoryDialog
 from .wheel import AutoScrollWheelFilter, ShiftWheelFilter, ZoomWheelFilter
 
 TIME_FORMATS = (
@@ -149,7 +150,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 0.9.0")
+        self.setWindowTitle("串口日志回放统计  版本 1.0.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -279,6 +280,10 @@ class MainWindow(QMainWindow):
         self.theme_btn = QToolButton()
         self.theme_btn.setText("切换浅色" if self.dark else "切换深色")
         self.theme_btn.clicked.connect(self._toggle_theme)
+        self.version_btn = QToolButton()
+        self.version_btn.setText("版本")
+        self.version_btn.setToolTip("查看版本历史与各版本核心功能")
+        self.version_btn.clicked.connect(self._show_version_history)
         top.addWidget(self.open_btn)
         top.addWidget(self.file_label, 1)
         top.addWidget(self.scroll_btn)
@@ -290,6 +295,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.columns_btn)
         top.addWidget(self.export_btn)
         top.addWidget(self.theme_btn)
+        top.addWidget(self.version_btn)
         root.addWidget(self.top_bar)
 
         self.search_bar = QFrame()
@@ -1236,6 +1242,10 @@ class MainWindow(QMainWindow):
         self._snippet_popup = popup
         popup.show_at(self.snippet_btn)
 
+    def _show_version_history(self):
+        dlg = VersionHistoryDialog(self)
+        dlg.exec()
+
     def _insert_snippet(self, text: str, replace: bool):
         text = (text or "").strip()
         if not text:
@@ -1673,8 +1683,10 @@ class MainWindow(QMainWindow):
     def on_event_hit(self, hit: EventHit):
         self.show_detail_at(hit.offset, hit.line_no, hit.pc_ms, hit.dev_sec)
 
-    def on_edit_events(self):
-        dlg = EventEditorDialog(self.defs, self.profile, self)
+    def on_edit_events(self, event_id: str = ""):
+        dlg = EventEditorDialog(
+            self.defs, self.profile, self, initial_event_id=event_id
+        )
         if dlg.exec():
             self.defs = dlg.result_events()
             save_profile(self.profile, self.defs)

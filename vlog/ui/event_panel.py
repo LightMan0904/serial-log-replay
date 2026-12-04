@@ -171,7 +171,7 @@ class EventTile(QFrame):
 
 class EventPanel(QFrame):
     event_selected = Signal(str)
-    edit_requested = Signal()
+    edit_requested = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -188,7 +188,9 @@ class EventPanel(QFrame):
         self.edit_btn = QToolButton()
         self.edit_btn.setText("编辑")
         self.edit_btn.setToolTip("编辑事件配置")
-        self.edit_btn.clicked.connect(self.edit_requested.emit)
+        self.edit_btn.clicked.connect(
+            lambda: self.edit_requested.emit(self._selected)
+        )
         head.addWidget(title)
         head.addStretch(1)
         head.addWidget(self.edit_btn)
