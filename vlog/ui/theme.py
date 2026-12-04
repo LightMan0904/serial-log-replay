@@ -204,13 +204,13 @@ QListWidget#versionList {{
     border-radius: 5px;
     padding: 3px;
 }}
-QListWidget#versionList::item {{ padding: 7px 8px; border-radius: 4px; }}
+QListWidget#versionList::item {{ padding: 7px 8px; margin: 2px 0; border-radius: 4px; }}
 QListWidget#versionList::item:hover {{ background: {c['panel2']}; }}
 QListWidget#versionList::item:selected {{
     background: {c['sel']};
     color: {c['accent']};
 }}
-QLabel#versionCoreTitle {{ color: {c['text']}; font-size: 16px; font-weight: 600; }}
+QLabel#versionCoreTitle {{ color: {c['text']}; font-size: 17px; font-weight: 600; padding: 2px 0 2px 0; }}
 QLabel#versionMeta {{ color: {c['muted']}; font-size: 11px; }}
 QTextBrowser#versionBody {{
     background: {c['panel']};

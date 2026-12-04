@@ -37,11 +37,14 @@ def test_version_dialog_uses_core_features():
     try:
         assert dlg.list.count() > 0
         assert dlg.core_title.text() not in ("", "优化并新增功能")
-        assert current_version() == "1.0.0"
+        assert current_version() == "1.0.1"
         assert dlg.select_version("1.0.0")
         assert "版本历史与事件配置联动" in dlg.core_title.text()
         dlg.select_version("0.9.0")
         assert "缩放" in dlg.core_title.text()
+        assert dlg.list.item(0).sizeHint().height() >= 44
+        assert dlg.width() >= 700
+        assert "当前版本" in dlg.list.item(0).text()
     finally:
         dlg.close()
 
