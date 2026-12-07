@@ -67,13 +67,25 @@ from ..eventdefs import (
 from ..lineindex import LineIndex
 from ..parser import PCDateTracker, decode_bytes, fmt_dev, fmt_pc, parse_line
 from ..quick_notes import QuickNote, QuickNoteStore
+from ..resource_metrics import (
+    ResourceConfig,
+    ResourceSeries,
+    ResourceTracker,
+    format_bytes,
+    load_resource_config,
+)
 from ..resources import resource_path
 from ..rtf import discard_document
 from ..rules import default_rules_path, load_rules
 from ..search import Hit, Query, _time_filter, parse_query
 from ..settings import load_settings, save_settings
 from ..source import LogSource, detect_record_state, probe_file
-from ..workers import RtfConvertWorker, ScanV2Worker, SearchWorker
+from ..workers import (
+    ResourceScanWorker,
+    RtfConvertWorker,
+    ScanV2Worker,
+    SearchWorker,
+)
 from .all_lines import AllLinesModel
 from .datetime_field import DateTimeField
 from .dialogs import ConfirmDialog, ExportProgressDialog, NoticeDialog
@@ -84,6 +96,7 @@ from .labels import level_label, seconds
 from .menu_button import TextMenuButton
 from .models import HitModel
 from .quick_notes import QuickNotesPanel
+from .resource_panel import ResourceChart, ResourcePanel
 from .regex_builder import RegexBuilderDialog, SearchLineEdit
 from .reminder import ReminderManager
 from .snippet_popup import SnippetPopover
@@ -150,7 +163,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 1.0.1")
+        self.setWindowTitle("串口日志回放统计  版本 1.1.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -208,6 +221,13 @@ class MainWindow(QMainWindow):
         self._live_scope = "all"
         self._auto_scroll = False
         self._center_pending = False
+        self.resources = ResourceSeries()
+        self.resource_tracker: ResourceTracker | None = None
+        self.resource_scan_worker: ResourceScanWorker | None = None
+        self.resource_config: ResourceConfig = load_resource_config()
+        self._resource_scan_seq = 0
+        self._last_resource_ui_ts = 0.0
+        self._resource_panel_height = 210
 
         self._build_ui()
         self.quick_notes = QuickNoteStore(self)
@@ -275,7 +295,13 @@ class MainWindow(QMainWindow):
         self.export_btn = TextMenuButton("导出")
         em = QMenu(self.export_btn)
         em.addAction("导出当前结果为表格").triggered.connect(self.export_csv)
-        em.addAction("导出事件统计为说明文件").triggered.connect(self.export_markdown)
+        em.addAction("导出事件统计与资源说明").triggered.connect(self.export_markdown)
+        em.addAction("导出资源占用为 CSV…").triggered.connect(
+            self.export_resources_csv
+        )
+        em.addAction("导出资源趋势图为 PNG…").triggered.connect(
+            self.export_resource_chart_png
+        )
         self.export_btn.setMenu(em)
         self.theme_btn = QToolButton()
         self.theme_btn.setText("切换浅色" if self.dark else "切换深色")
@@ -493,7 +519,21 @@ class MainWindow(QMainWindow):
         self.split.setCollapsible(0, False)
         self.split.setCollapsible(1, False)
         self.split.setCollapsible(2, False)
-        root.addWidget(self.split, 1)
+        self.resource_panel = ResourcePanel()
+        self.resource_panel.setVisible(False)
+        self.resource_panel.close_requested.connect(self._hide_resource_panel)
+        self.resource_panel.sample_activated.connect(self._locate_resource_sample)
+
+        self.workspace_split = QSplitter(Qt.Vertical)
+        self.workspace_split.setObjectName("workspaceSplit")
+        self.workspace_split.setHandleWidth(6)
+        self.workspace_split.setChildrenCollapsible(False)
+        self.workspace_split.addWidget(self.split)
+        self.workspace_split.addWidget(self.resource_panel)
+        self.workspace_split.setStretchFactor(0, 1)
+        self.workspace_split.setStretchFactor(1, 0)
+        self.workspace_split.setSizes([600, 210])
+        root.addWidget(self.workspace_split, 1)
 
         sb = self.statusBar()
         self.status_label = QLabel("就绪")
@@ -514,7 +554,13 @@ class MainWindow(QMainWindow):
         self.quick_note_btn.setText("速记")
         self.quick_note_btn.setToolTip("打开速记区")
         self.quick_note_btn.clicked.connect(self._show_quick_notes)
+        self.resource_btn = QToolButton()
+        self.resource_btn.setText("资源 --")
+        self.resource_btn.setToolTip("查看日志中的 CPU / 内存占用")
+        self.resource_btn.setEnabled(False)
+        self.resource_btn.clicked.connect(self._toggle_resource_panel)
         sb.addWidget(self.status_label, 1)
+        sb.addPermanentWidget(self.resource_btn)
         sb.addPermanentWidget(self.quick_note_btn)
         sb.addPermanentWidget(self.main_zoom_btn)
         sb.addPermanentWidget(self.count_label)
@@ -670,6 +716,8 @@ class MainWindow(QMainWindow):
         if self.all_model:
             self.all_model.set_dark(self.dark)
         self.theme_btn.setText("切换浅色" if self.dark else "切换深色")
+        if hasattr(self, "resource_panel"):
+            self.resource_panel.set_dark(self.dark)
         if hasattr(self, "reminder_manager"):
             self.reminder_manager.set_dark(self.dark)
 
@@ -943,6 +991,7 @@ class MainWindow(QMainWindow):
         self.view_mode = "all"
         self._set_auto_scroll(False)
         self.scroll_btn.setEnabled(False)
+        self._reset_resources()
 
     # ------------------------------------------------------------------
     def _start_scan(self):
@@ -950,6 +999,7 @@ class MainWindow(QMainWindow):
             return
         self._stop_all()
         self.live = False
+        self._reset_resources()
         self.reminder_manager.close_all()
         self._set_auto_scroll(False)
         self.scroll_btn.setEnabled(False)
@@ -995,6 +1045,7 @@ class MainWindow(QMainWindow):
                 f"已加载 {self.index.count:,} 行（{seconds(elapsed)}）；默认显示全部日志"
             )
         self.count_label.setText(f"全部 {self.index.count:,} 行")
+        self._start_resource_scan()
 
     def _on_scan_failed(self, msg: str):
         self.progress.setVisible(False)
@@ -1010,6 +1061,9 @@ class MainWindow(QMainWindow):
         self._stop_all()
         self.live = True
         self._pending_path = ""
+        self._reset_resources()
+        self.resource_tracker = ResourceTracker(load_resource_config())
+        self._last_resource_ui_ts = 0.0
         self.index = LineIndex()
         self.clock = ClockMap()
         self.dyn = DynamicEventEngine(self.defs, self.clock, self.source, self.index)
@@ -1038,6 +1092,9 @@ class MainWindow(QMainWindow):
     def _reset_live_from_now(self):
         self._stop_tail()
         self._stop_search()
+        self._reset_resources()
+        self.resource_tracker = ResourceTracker(load_resource_config())
+        self._last_resource_ui_ts = 0.0
         self.source.reset_tail()
         self.index = LineIndex()
         self.clock = ClockMap()
@@ -1130,6 +1187,14 @@ class MainWindow(QMainWindow):
             if p.dev_valid and p.pc_ms:
                 self.clock.add(p.pc_ms, p.dev_sec)
             self.dyn.process_line(p, p.text)
+            if self.resource_tracker:
+                self.resource_tracker.feed(
+                    p.text,
+                    p.pc_ms,
+                    p.dev_sec if p.dev_valid else None,
+                    p.line_no,
+                    off,
+                )
             if self.current_query is not None:
                 if self._live_accept(p, p.text, raw):
                     dev = p.dev_sec if p.dev_valid else None
@@ -1167,6 +1232,9 @@ class MainWindow(QMainWindow):
         if now - self._last_stats_ts > 1.0:
             self._last_stats_ts = now
             self.event_panel.update_snapshot(self.dyn.snapshot())
+        if now - self._last_resource_ui_ts > 1.0:
+            self._last_resource_ui_ts = now
+            self._refresh_resource_ui()
 
     # ------------------------------------------------------------------
     def _live_accept(self, p, text: str, raw: bytes) -> bool:
@@ -1733,6 +1801,154 @@ class MainWindow(QMainWindow):
                     pass
             w.wait(5000)
 
+    # ------------------------------------------------------------------
+    def _stop_resource_scan(self):
+        if self.resource_scan_worker:
+            w = self.resource_scan_worker
+            self.resource_scan_worker = None
+            self._resource_scan_seq += 1
+            w.cancel()
+            for sig in (w.done, w.failed, w.progress):
+                try:
+                    sig.disconnect()
+                except Exception:
+                    pass
+            w.wait(5000)
+
+    def _reset_resources(self):
+        self._stop_resource_scan()
+        self.resources = ResourceSeries()
+        self.resource_tracker = None
+        if hasattr(self, "resource_panel"):
+            self.resource_panel.set_scanning(False)
+            self.resource_panel.set_series(self.resources)
+        self._update_resource_button()
+
+    def _start_resource_scan(self):
+        self._stop_resource_scan()
+        self.resources = ResourceSeries()
+        self.resource_tracker = None
+        if not self.source or self.index is None or self.index.count <= 0:
+            self._update_resource_button()
+            return
+        self._resource_scan_seq += 1
+        seq = self._resource_scan_seq
+        self.resource_config = load_resource_config()
+        self.resource_btn.setEnabled(True)
+        self.resource_btn.setText("资源 分析中")
+        self.resource_panel.set_scanning(True)
+        w = ResourceScanWorker(self.source, self.index, self.resource_config, self)
+        self.resource_scan_worker = w
+        w.progress.connect(
+            lambda done, total, phase, s=seq: self._on_resource_progress(
+                done, total, phase, s
+            )
+        )
+        w.done.connect(lambda series, s=seq: self._on_resource_done(series, s))
+        w.failed.connect(lambda msg, s=seq: self._on_resource_failed(msg, s))
+        w.start()
+
+    def _on_resource_progress(self, done: int, total: int, phase: str, seq: int):
+        if seq != self._resource_scan_seq:
+            return
+        pct = int(min(100, done * 100 / total)) if total else 0
+        self.resource_btn.setText(f"资源 分析中 {pct}%")
+
+    def _on_resource_done(self, series: ResourceSeries, seq: int):
+        if seq != self._resource_scan_seq:
+            return
+        self.resource_scan_worker = None
+        self.resources = series or ResourceSeries()
+        self.resource_panel.set_scanning(False)
+        self.resource_panel.set_series(
+            self.resources,
+            "实时" if self.live else "全日志",
+        )
+        self._update_resource_button()
+
+    def _on_resource_failed(self, msg: str, seq: int):
+        if seq != self._resource_scan_seq:
+            return
+        self.resource_scan_worker = None
+        self.resources = ResourceSeries()
+        self.resource_panel.set_scanning(False)
+        self.resource_panel.set_series(self.resources)
+        self.resource_btn.setText("资源 --")
+        self.resource_btn.setToolTip(f"资源分析失败：{msg}")
+
+    def _update_resource_button(self):
+        if not self.source:
+            self.resource_btn.setEnabled(False)
+            self.resource_btn.setText("资源 --")
+            self.resource_btn.setToolTip("先打开日志")
+            return
+        self.resource_btn.setEnabled(True)
+        if self.resource_scan_worker is not None:
+            return
+        cpu = (
+            self.resources.latest_cpu_sample.cpu_busy
+            if self.resources.latest_cpu_sample is not None
+            else None
+        )
+        mem = (
+            self.resources.latest_mem_sample.mem_used_pct
+            if self.resources.latest_mem_sample is not None
+            else None
+        )
+        parts = []
+        if cpu is not None:
+            parts.append(f"CPU 使用 {cpu:.1f}%")
+        if mem is not None:
+            parts.append(f"内存 使用 {mem:.1f}%")
+        self.resource_btn.setText(" · ".join(parts) if parts else "资源 --")
+        count = len(self.resources.samples)
+        self.resource_btn.setToolTip(
+            f"CPU/内存资源占用，采样 {count} 条；点击打开趋势"
+            if count
+            else "未识别到资源占用日志；点击查看说明"
+        )
+
+    def _toggle_resource_panel(self):
+        if self.resource_panel.isVisible():
+            self._hide_resource_panel()
+        else:
+            self._show_resource_panel()
+
+    def _show_resource_panel(self):
+        self.resource_panel.setVisible(True)
+        total = max(300, self.workspace_split.height())
+        height = max(170, min(self._resource_panel_height, max(170, total - 250)))
+        self.workspace_split.setSizes([max(200, total - height), height])
+        if self.resource_scan_worker is not None:
+            self.resource_panel.set_scanning(True)
+        else:
+            self.resource_panel.set_scanning(False)
+            self.resource_panel.set_series(
+                self.resources, "实时" if self.live else "全日志"
+            )
+
+    def _hide_resource_panel(self):
+        if self.resource_panel.isVisible() and self.resource_panel.height() > 0:
+            self._resource_panel_height = self.resource_panel.height()
+        self.resource_panel.setVisible(False)
+
+    def _refresh_resource_ui(self):
+        self._update_resource_button()
+        if self.resource_panel.isVisible():
+            self.resource_panel.set_series(
+                self.resources, "实时" if self.live else "全日志"
+            )
+
+    def _locate_resource_sample(self, sample):
+        if not self.source or sample is None:
+            return
+        self.show_detail_at(
+            sample.offset,
+            sample.line_no,
+            sample.pc_ms,
+            sample.dev_sec,
+        )
+
     def _stop_search(self):
         if self.search_worker:
             w = self.search_worker
@@ -1749,6 +1965,7 @@ class MainWindow(QMainWindow):
         self._stop_tail()
         self._stop_scan()
         self._stop_search()
+        self._stop_resource_scan()
         self.progress.setVisible(False)
         self.stop_btn.setVisible(False)
         self.search_btn.setEnabled(True)
@@ -1826,6 +2043,195 @@ class MainWindow(QMainWindow):
         finally:
             self._exporting = False
 
+    def export_resources_csv(self):
+        if self._exporting:
+            return
+        if not self.resources.samples:
+            self._warn("没有资源数据", "当前日志未识别到 CPU/内存资源采样。")
+            return
+        stem = "日志"
+        if self.source:
+            stem = os.path.splitext(os.path.basename(self.source.display_path))[0]
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出资源占用",
+            os.path.join(self.last_dir, f"资源占用_{stem}.csv"),
+            "表格文件 (*.csv)",
+        )
+        if not path:
+            return
+        samples = list(self.resources.samples)
+        n = len(samples)
+        progress = ExportProgressDialog("正在导出资源占用", self)
+        progress.set_detail(f"共 {n:,} 条资源采样")
+        progress.set_progress(0, n)
+        progress.show()
+        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+        self._exporting = True
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(
+                    [
+                        "行号",
+                        "电脑时间",
+                        "设备时间",
+                        "CPU使用率(%)",
+                        "USER",
+                        "SYS",
+                        "WAIT",
+                        "IDLE",
+                        "SIRQ",
+                        "SOFTIRQ",
+                        "IRQ",
+                        "NICE",
+                        "STEAL",
+                        "内存总量(KB)",
+                        "内存空闲(KB)",
+                        "内存可用(KB)",
+                        "Buffers(KB)",
+                        "Cache(KB)",
+                        "应用占用(KB)",
+                        "应用占用(%)",
+                        "原始日志",
+                    ]
+                )
+                for i, sample in enumerate(samples):
+                    cpu = sample.cpu_fields
+                    mem = sample.mem_bytes
+
+                    def kb(key):
+                        value = mem.get(key)
+                        return f"{value / 1024.0:.2f}" if value is not None else ""
+
+                    writer.writerow(
+                        [
+                            sample.line_no,
+                            fmt_pc(sample.pc_ms) if sample.pc_ms else "",
+                            fmt_dev(sample.dev_sec, True) if sample.dev_sec else "",
+                            f"{sample.cpu_busy:.2f}"
+                            if sample.cpu_busy is not None
+                            else "",
+                            f"{cpu.get('user', '')}",
+                            f"{cpu.get('sys', '')}",
+                            f"{cpu.get('wait', '')}",
+                            f"{cpu.get('idle', '')}",
+                            f"{cpu.get('sirq', '')}",
+                            f"{cpu.get('softirq', '')}",
+                            f"{cpu.get('irq', '')}",
+                            f"{cpu.get('nice', '')}",
+                            f"{cpu.get('steal', '')}",
+                            kb("total"),
+                            kb("free"),
+                            kb("available"),
+                            kb("buffers"),
+                            kb("cache"),
+                            f"{sample.mem_used / 1024.0:.2f}"
+                            if sample.mem_used is not None
+                            else "",
+                            f"{sample.mem_used_pct:.2f}"
+                            if sample.mem_used_pct is not None
+                            else "",
+                            sample.text.replace("\r", " ").replace("\n", " "),
+                        ]
+                    )
+                    if i % 250 == 0:
+                        progress.set_progress(i + 1, n)
+                        QApplication.processEvents(QEventLoop.ExcludeUserInputEvents)
+            progress.set_progress(n, n)
+            progress.finish()
+            self.status_label.setText(f"已导出 {n:,} 条资源采样：{path}")
+            self._notice("导出成功", f"资源占用已导出。\n文件：{path}", True)
+        except Exception as e:
+            progress.finish()
+            self.status_label.setText("资源导出失败")
+            self._notice("导出失败", f"无法写入文件：\n{path}\n\n原因：{e}", False)
+        finally:
+            self._exporting = False
+
+    def export_resource_chart_png(self):
+        if not self.resources.samples:
+            self._warn("没有资源数据", "当前日志未识别到 CPU/内存资源采样。")
+            return
+        stem = "日志"
+        if self.source:
+            stem = os.path.splitext(os.path.basename(self.source.display_path))[0]
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "导出资源趋势图",
+            os.path.join(self.last_dir, f"资源趋势_{stem}.png"),
+            "PNG 图片 (*.png)",
+        )
+        if not path:
+            return
+        try:
+            if self.resource_panel.isVisible() and self.resource_panel.chart.width() > 20:
+                pix = self.resource_panel.chart.grab()
+            else:
+                chart = ResourceChart()
+                chart.set_dark(self.dark)
+                chart.set_series(self.resources)
+                chart.resize(1200, 300)
+                pix = chart.grab()
+            if not pix.save(path, "PNG"):
+                raise OSError("保存 PNG 失败")
+            self.status_label.setText(f"已导出资源趋势图：{path}")
+            self._notice("导出成功", f"资源趋势图已导出。\n文件：{path}", True)
+        except Exception as e:
+            self.status_label.setText("资源图表导出失败")
+            self._notice("导出失败", f"无法写入文件：\n{path}\n\n原因：{e}", False)
+
+    def _resource_markdown_lines(self) -> list[str]:
+        if not self.resources.samples:
+            return []
+        lines = ["", "## 资源占用", ""]
+        lines.append(f"- 数据范围：{'实时' if self.live else '全日志'}")
+        lines.append(f"- 采样数：{len(self.resources.samples)}")
+        cpu = self.resources.latest_cpu_sample
+        mem = self.resources.latest_mem_sample
+        if cpu and cpu.cpu_busy is not None:
+            lines.extend(
+                [
+                    "",
+                    "### CPU",
+                    f"- 当前使用率：{cpu.cpu_busy:.1f}%（剩余 {100 - cpu.cpu_busy:.1f}%）",
+                ]
+            )
+            if self.resources.cpu_peak is not None:
+                lines.append(
+                    f"- 峰值：{self.resources.cpu_peak:.1f}% / "
+                    f"平均：{self.resources.avg_cpu:.1f}%"
+                )
+            breakdown = " / ".join(
+                f"{k.upper()} {v:g}" for k, v in cpu.cpu_fields.items()
+            )
+            if breakdown:
+                lines.append(f"- 字段：{breakdown}")
+        if mem and (mem.mem_used_pct is not None or mem.mem_bytes):
+            lines.extend(["", "### 内存"])
+            if mem.mem_used_pct is not None:
+                lines.append(
+                    f"- 应用占用：{mem.mem_used_pct:.1f}%"
+                    f"（剩余 {100 - mem.mem_used_pct:.1f}%）"
+                )
+            if self.resources.mem_peak is not None:
+                lines.append(
+                    f"- 峰值：{self.resources.mem_peak:.1f}% / "
+                    f"平均：{self.resources.avg_mem:.1f}%"
+                )
+            labels = {
+                "total": "总量",
+                "free": "空闲",
+                "available": "可用",
+                "buffers": "Buffers",
+                "cache": "Cache",
+            }
+            for key, label in labels.items():
+                value = mem.mem_bytes.get(key)
+                if value is not None:
+                    lines.append(f"- {label}：{format_bytes(value)}")
+        return lines
+
     def export_markdown(self):
         if self._exporting:
             return
@@ -1850,6 +2256,7 @@ class MainWindow(QMainWindow):
                     "~" + fmt_dev(h.dev_est, True) if h.dev_est else "无设备时间"
                 )
                 lines.append(f"  - {dev}  {h.matched} {h.param}  {h.note}")
+        lines.extend(self._resource_markdown_lines())
         progress = ExportProgressDialog("正在导出事件统计", self, busy=True)
         progress.set_detail("正在写入说明文件…")
         progress.show()

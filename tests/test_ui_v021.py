@@ -117,7 +117,7 @@ def test_detail_highlight_and_pulse(monkeypatch):
 
 def test_chinese_ui_and_button_borders(monkeypatch):
     app, w = make_window(monkeypatch)
-    assert "1.0.1" in w.windowTitle()
+    assert "1.1.0" in w.windowTitle()
     assert "串口日志回放统计" in w.windowTitle()
     assert [w.level_combo.itemText(i) for i in range(w.level_combo.count())] == [
         "全部级别",

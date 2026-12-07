@@ -53,6 +53,38 @@ QFrame#eventPanel, QFrame#eventDrawer, QFrame#detailPanel {{
     border: 1px solid {c['border']};
     border-radius: 6px;
 }}
+QFrame#resourcePanel {{
+    background: {c['panel']};
+    border: 1px solid {c['border']};
+    border-radius: 6px;
+}}
+QLabel#resourceScope {{
+    color: {c['muted']};
+    background: {c['panel2']};
+    border: 1px solid {c['border']};
+    border-radius: 4px;
+    padding: 1px 6px;
+}}
+QLabel#resourceChip {{
+    color: {c['accent']};
+    background: {c['panel2']};
+    border: 1px solid {c['border']};
+    border-radius: 4px;
+    padding: 1px 7px;
+}}
+QLabel#resourceSummary {{ color: {c['muted']}; }}
+QDialog#resourceDetailsDialog {{ background: {c['panel']}; }}
+QTableWidget#resourceTable {{
+    background: {c['panel']};
+    alternate-background-color: {c['panel2']};
+    border: 1px solid {c['border']};
+    gridline-color: {c['border']};
+    color: {c['text']};
+}}
+QTableWidget#resourceTable::item:selected {{
+    background: {c['sel']};
+    color: {c['accent']};
+}}
 QFrame#detailPanel[active="true"] {{ border: 2px solid {c['accent']}; }}
 QSplitter#mainSplit, QSplitter#logArea {{
     background: {c['panel']};

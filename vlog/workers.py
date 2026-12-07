@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from .eventdefs import EventDef
+from .resource_metrics import ResourceConfig, scan_resources
 from .rtf import convert_rtf
 from .rules import RuleSet
 from .scan_v2 import ScanResult, scan_dynamic
@@ -54,6 +55,36 @@ class ScanV2Worker(QThread):
             )
             if not self._cancel:
                 self.done.emit(self.result, time.time() - t0)
+        except Exception as e:  # pragma: no cover
+            self.failed.emit(f"{type(e).__name__}: {e}")
+
+
+class ResourceScanWorker(QThread):
+    progress = Signal(int, int, str)
+    done = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, source: LogSource, index, config: ResourceConfig, parent=None):
+        super().__init__(parent)
+        self.source = source
+        self.index = index
+        self.config = config
+        self._cancel = False
+
+    def cancel(self):
+        self._cancel = True
+
+    def run(self):
+        try:
+            series = scan_resources(
+                self.source,
+                self.index,
+                self.config,
+                progress=lambda a, b, c: self.progress.emit(a, b, c),
+                cancel=lambda: self._cancel,
+            )
+            if not self._cancel:
+                self.done.emit(series)
         except Exception as e:  # pragma: no cover
             self.failed.emit(f"{type(e).__name__}: {e}")
 
