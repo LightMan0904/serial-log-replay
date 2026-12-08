@@ -8,6 +8,7 @@ from vlog.resource_metrics import (
     ResourceTracker,
     format_bytes,
     load_resource_config,
+    save_resource_config,
     parse_resource_line,
     scan_resources,
 )
@@ -121,3 +122,21 @@ def test_custom_alias_config(tmp_path):
     )
     sample = tracker.series.samples[0]
     assert sample.mem_used_pct == 60.0
+
+
+def test_save_and_load_custom_direct_aliases(tmp_path):
+    path = tmp_path / "custom_aliases.json"
+    cfg = ResourceConfig()
+    cfg.cpu_direct_aliases = ["CPULOADX"]
+    cfg.memory_direct_aliases = ["MEMUSEX"]
+    cfg.cpu_aliases["user"] = ["USRX"]
+    save_resource_config(cfg, str(path))
+    loaded = load_resource_config(str(path))
+    assert loaded.cpu_direct_aliases == ["CPULOADX"]
+    assert loaded.memory_direct_aliases == ["MEMUSEX"]
+    assert loaded.cpu_aliases["user"] == ["USRX"]
+    tracker = ResourceTracker(loaded)
+    assert tracker.feed("cpu: CPULOADX=32% USRX=2", line_no=1)
+    assert tracker.feed("mem: MEMUSEX=61%", line_no=2)
+    assert tracker.series.cpu_peak == 32.0
+    assert tracker.series.mem_peak == 61.0

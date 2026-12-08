@@ -1,8 +1,8 @@
-# 串口日志回放统计（serial-log-replay）v1.2.0
+# 串口日志回放统计（serial-log-replay）v1.5.0
 
 面向测试工程师的 **串口日志** 快速分析工具：拖入 `.log` → 自动判断录制状态 → 全量日志浏览 / 关键词过滤 → 右侧可配置事件统计 → 悬停看电脑/设备时间 → 点击看前后 100 条。
 
-> v1.2.0 重点：**CPU/内存资源识别、图表缩放、资源面板调整与资源导出**。
+> v1.5.0 重点：**实时资源更新、CSV/PNG 资源导出、外部日志时间格式兼容与大采样性能优化**。
 > 不修改原始日志、不联网、不替代开发定因。
 
 ![界面](docs/screenshot.png)
@@ -31,15 +31,15 @@ python -m pip install -r requirements.txt
 ### 1.3 CLI 统计
 
 ```powershell
-python -m vlog.probe "<日志目录>\2026-12-02-103146_demo.log"
-python -m vlog.probe "<日志目录>\2026-10-19-091507_demo.log" --profile profile_b
+python -m vlog.probe "<日志目录>\demo.log"
+python -m vlog.probe "<日志目录>\demo.log" --profile profile_b
 ```
 
 仓库自带演示日志 `docs/2026-01-01-090000_demo.log`，可直接拖入体验。
 
 ---
 
-## 2. 界面与 v1.2.0 行为
+## 2. 界面与 v1.5.0 行为
 
 ```text
 [打开日志] 文件名/大小           ●已结束/录制中   模式   配置方案   列显示  导出  切换浅色
@@ -212,8 +212,15 @@ python -m vlog.probe "<日志目录>\2026-10-19-091507_demo.log" --profile profi
 - “明细…”可查看资源采样并定位日志行。
 - 支持导出资源占用 CSV、资源趋势图 PNG；说明文件包含资源摘要。
 - 支持通过 `%APPDATA%\VehicleLogLens\resource_aliases.json` 扩展字段别名。
+- 资源面板“解析设置…”可直接修改 CPU/内存字段别名、直接使用率关键词和额外候选关键词。
+- 实时录制日志打开时先分析已有内容，后续新增 CPU/内存采样持续合并，状态栏和图表同步更新。
+- X 轴明确标注 `PC 时间`；支持 SecureCRT 多种日期/时间格式和 MobaXterm 逐行时间戳。
+- 无逐行 PC 时间时自动回退设备时间或行号，不混用时间单位；资源统计独立于关键词过滤。
+- 资源图表使用缓存和二分窗口，数千条资源采样下缩放、拖拽、悬停保持流畅。
 
 ![资源占用](docs/screenshot_resource.png)
+
+![解析设置](docs/screenshot_resource_settings.png)
 
 ---
 

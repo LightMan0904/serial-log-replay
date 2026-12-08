@@ -12,6 +12,7 @@ must be tolerant: search for timestamps instead of matching the whole line.
 from __future__ import annotations
 
 import datetime as _dt
+import os
 import re
 from dataclasses import dataclass, field
 from typing import Optional
@@ -71,16 +72,26 @@ def _to_sec(y: int, mo: int, d: int, h: int, mi: int, s: int) -> int:
 
 
 def parse_pc_filename_date(path: str) -> _dt.date:
-    """SecureCRT file names start with the recording date, e.g. 2026-10-19-091507."""
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})-\d{6}", path)
+    """Infer the recording date from a log filename.
+
+    SecureCRT and MobaXterm use several filename layouts, including
+    ``2026-12-08-143742``, ``session-YYYYMMDD-HH-MM-SS`` and
+    ``session_20240615_142238``.
+    """
+    name = os.path.basename(path)
+    m = re.search(r"(\d{4})-(\d{2})-(\d{2})-\d{6}", name)
     if m:
         try:
             return _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
         except ValueError:
             pass
+    # Compact YYYYMMDD surrounded by non-digits (not a longer number).
+    for m in re.finditer(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", name):
+        try:
+            return _dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            continue
     try:
-        import os
-
         return _dt.datetime.fromtimestamp(os.path.getmtime(path)).date()
     except Exception:
         return _dt.date.today()
@@ -191,6 +202,115 @@ def _epoch_ms(sec: int, ms: int = 0) -> int:
         return 0
 
 
+
+# Flexible time-of-day/full-date prefixes used by different terminal tools.
+# SecureCRT's custom log data and MobaXterm's timestamp log type can produce
+# several separator/locale combinations, so parse families instead of exact
+# strings.
+_FLEX_DT_RE = re.compile(
+    r"^(?:"
+    r"(?P<y>\d{4})[-/.](?P<mo>\d{1,2})[-/.](?P<d>\d{1,2})"
+    r"|(?P<mo2>\d{1,2})/(?P<d2>\d{1,2})/(?P<y2>\d{4}|\d{2})"
+    r"|(?P<y3>\d{4})(?P<mo3>\d{2})(?P<d3>\d{2})"
+    r")"
+    r"[ _T-]?"
+    r"(?P<h>\d{1,2})[:.-](?P<mi>\d{2})[:.-](?P<s>\d{2})"
+    r"(?:[.,:](?P<ms>\d{1,3}))?"
+    r"(?:[ _]?(?:[A-Za-z]{1,8}|[+-]\d{2}:?\d{2}))?"
+    r"$"
+)
+_FLEX_COMPACT_DT_RE = re.compile(
+    r"^(?P<y>\d{4})(?P<mo>\d{2})(?P<d>\d{2})"
+    r"[_ T-]?(?P<h>\d{2})(?P<mi>\d{2})(?P<s>\d{2})"
+    r"(?:[.,](?P<ms>\d{1,3}))?$"
+)
+_FLEX_TIME_RE = re.compile(
+    r"^(?P<h>\d{1,2})[:.\-](?P<mi>\d{2})[:.\-](?P<s>\d{2})"
+    r"(?:[.,:](?P<ms>\d{1,3}))?$"
+)
+
+
+def _valid_date(y: int, mo: int, d: int) -> bool:
+    try:
+        _dt.date(y, mo, d)
+        return True
+    except ValueError:
+        return False
+
+
+def _valid_time(h: int, mi: int, s: int) -> bool:
+    return 0 <= h < 24 and 0 <= mi < 60 and 0 <= s < 60
+
+
+def _flex_clock(ms: str | None) -> int:
+    return int(((ms or "0") + "000")[:3])
+
+
+def _parse_flex_pc_prefix(
+    b: bytes, tracker: PCDateTracker
+) -> Optional[tuple[int, str, str, int]]:
+    """Parse bracketed SecureCRT/MobaXterm timestamp families.
+
+    Returns (pc_ms, raw_prefix, kind, prefix_len) or None.  Only the first
+    bracket at the line start is considered, so device/business timestamps in
+    the body are never promoted to PC time.
+    """
+    b = _strip_bom(b)
+    if not b.startswith(b"["):
+        return None
+    end = b.find(b"]")
+    if end <= 1:
+        return None
+    try:
+        content = b[1:end].decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    prefix_len = end + 1
+    raw = decode_bytes(b[:prefix_len])
+
+    m = _FLEX_COMPACT_DT_RE.match(content)
+    if m:
+        y, mo, d = int(m.group("y")), int(m.group("mo")), int(m.group("d"))
+        h, mi, sec = int(m.group("h")), int(m.group("mi")), int(m.group("s"))
+        if _valid_date(y, mo, d) and _valid_time(h, mi, sec):
+            pc = _wall_ms(y, mo, d, h, mi, sec, _flex_clock(m.group("ms")))
+            tracker.last_pc_ms = pc
+            return pc, raw, "compact", prefix_len
+
+    m = _FLEX_DT_RE.match(content)
+    if m:
+        if m.group("y"):
+            y = int(m.group("y"))
+            mo = int(m.group("mo"))
+            d = int(m.group("d"))
+        elif m.group("y3"):
+            y = int(m.group("y3"))
+            mo = int(m.group("mo3"))
+            d = int(m.group("d3"))
+        else:
+            y = int(m.group("y2"))
+            if y < 100:
+                y += 2000
+            mo = int(m.group("mo2"))
+            d = int(m.group("d2"))
+        h, mi, sec = int(m.group("h")), int(m.group("mi")), int(m.group("s"))
+        if _valid_date(y, mo, d) and _valid_time(h, mi, sec):
+            pc = _wall_ms(y, mo, d, h, mi, sec, _flex_clock(m.group("ms")))
+            tracker.last_pc_ms = pc
+            return pc, raw, "datetime", prefix_len
+
+    m = _FLEX_TIME_RE.match(content)
+    if m:
+        h, mi, sec = int(m.group("h")), int(m.group("mi")), int(m.group("s"))
+        if _valid_time(h, mi, sec):
+            tod = h * 3_600_000 + mi * 60_000 + sec * 1_000 + _flex_clock(
+                m.group("ms")
+            )
+            pc = tracker.track(tod)
+            return pc, raw, "time", prefix_len
+    return None
+
+
 def parse_pc_prefix(
     raw: bytes, tracker: PCDateTracker
 ) -> tuple[Optional[int], str, str, int]:
@@ -264,6 +384,9 @@ def parse_pc_prefix(
             + int(m.group(4)) * 1_000
         )
         return tracker.track(tod_ms), decode_bytes(b[: m.end()]), "rtf", m.end()
+    flexible = _parse_flex_pc_prefix(b, tracker)
+    if flexible is not None:
+        return flexible
     return None, "", "", 0
 
 

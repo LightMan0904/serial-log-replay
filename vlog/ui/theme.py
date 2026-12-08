@@ -73,7 +73,15 @@ QLabel#resourceChip {{
     padding: 1px 7px;
 }}
 QLabel#resourceSummary {{ color: {c['muted']}; }}
-QDialog#resourceDetailsDialog {{ background: {c['panel']}; }}
+QDialog#resourceDetailsDialog, QDialog#resourceSettingsDialog {{ background: {c['panel']}; }}
+QTabWidget::pane {{ border: 1px solid {c['border']}; background: {c['panel']}; }}
+QTabBar::tab {{
+    background: {c['panel2']};
+    color: {c['text']};
+    border: 1px solid {c['border']};
+    padding: 5px 12px;
+}}
+QTabBar::tab:selected {{ background: {c['sel']}; color: {c['accent']}; }}
 QTableWidget#resourceTable {{
     background: {c['panel']};
     alternate-background-color: {c['panel2']};

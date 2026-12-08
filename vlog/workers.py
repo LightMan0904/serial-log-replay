@@ -6,6 +6,7 @@ import time
 from PySide6.QtCore import QThread, Signal
 
 from .eventdefs import EventDef
+from .lineindex import LineIndex
 from .resource_metrics import ResourceConfig, scan_resources
 from .rtf import convert_rtf
 from .rules import RuleSet
@@ -64,11 +65,17 @@ class ResourceScanWorker(QThread):
     done = Signal(object)
     failed = Signal(str)
 
-    def __init__(self, source: LogSource, index, config: ResourceConfig, parent=None):
+    def __init__(
+        self,
+        source: LogSource,
+        index=None,
+        config: ResourceConfig | None = None,
+        parent=None,
+    ):
         super().__init__(parent)
         self.source = source
         self.index = index
-        self.config = config
+        self.config = config or ResourceConfig()
         self._cancel = False
 
     def cancel(self):
@@ -76,11 +83,26 @@ class ResourceScanWorker(QThread):
 
     def run(self):
         try:
+            index = self.index
+            if index is None:
+                index = LineIndex.build(
+                    self.source,
+                    progress=lambda done, total: self.progress.emit(
+                        int(done * 30 / max(1, total)),
+                        100,
+                        "构建资源索引",
+                    ),
+                    cancel=lambda: self._cancel,
+                )
+                if self._cancel:
+                    return
             series = scan_resources(
                 self.source,
-                self.index,
+                index,
                 self.config,
-                progress=lambda a, b, c: self.progress.emit(a, b, c),
+                progress=lambda a, b, c: self.progress.emit(
+                    30 + int(a * 70 / max(1, b)), 100, c
+                ),
                 cancel=lambda: self._cancel,
             )
             if not self._cancel:

@@ -133,6 +133,12 @@ class ResourceConfig:
     mem_aliases: dict[str, list[str]] = field(
         default_factory=lambda: {k: list(v) for k, v in MEM_ALIASES_DEFAULT.items()}
     )
+    cpu_direct_aliases: list[str] = field(
+        default_factory=lambda: list(CPU_DIRECT_ALIASES)
+    )
+    memory_direct_aliases: list[str] = field(
+        default_factory=lambda: list(MEM_DIRECT_ALIASES)
+    )
     extra_anchors: list[str] = field(
         default_factory=lambda: list(DEFAULT_EXTRA_ANCHORS)
     )
@@ -143,12 +149,12 @@ class ResourceConfig:
         for canonical, aliases in self.cpu_aliases.items():
             for alias in aliases:
                 out[_norm_key(alias)] = ("cpu", canonical)
-        for alias in CPU_DIRECT_ALIASES:
+        for alias in self.cpu_direct_aliases:
             out[_norm_key(alias)] = ("cpu_direct", "cpu")
         for canonical, aliases in self.mem_aliases.items():
             for alias in aliases:
                 out[_norm_key(alias)] = ("mem", canonical)
-        for alias in MEM_DIRECT_ALIASES:
+        for alias in self.memory_direct_aliases:
             out[_norm_key(alias)] = ("mem_direct", "mem")
         return out
 
@@ -158,8 +164,8 @@ class ResourceConfig:
             values.update(aliases)
         for aliases in self.mem_aliases.values():
             values.update(aliases)
-        values.update(CPU_DIRECT_ALIASES)
-        values.update(MEM_DIRECT_ALIASES)
+        values.update(self.cpu_direct_aliases)
+        values.update(self.memory_direct_aliases)
         return sorted(
             {v.strip() for v in values if len(v.strip()) >= 2},
             key=len,
@@ -204,7 +210,40 @@ def load_resource_config(path: Optional[str] = None) -> ResourceConfig:
         cfg.extra_anchors.extend(
             str(v).strip() for v in extra if str(v).strip()
         )
+    for key, target in (
+        ("cpu_direct_aliases", cfg.cpu_direct_aliases),
+        ("memory_direct_aliases", cfg.memory_direct_aliases),
+    ):
+        raw = data.get(key)
+        if isinstance(raw, list):
+            values = [str(v).strip() for v in raw if str(v).strip()]
+            if values:
+                target[:] = values
     return cfg
+
+
+def save_resource_config(config: ResourceConfig, path: Optional[str] = None) -> str:
+    path = path or resource_config_path()
+    directory = os.path.dirname(path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    payload = {
+        "version": 1,
+        "cpu_aliases": {
+            key: list(values) for key, values in config.cpu_aliases.items()
+        },
+        "memory_aliases": {
+            key: list(values) for key, values in config.mem_aliases.items()
+        },
+        "cpu_direct_aliases": list(config.cpu_direct_aliases),
+        "memory_direct_aliases": list(config.memory_direct_aliases),
+        "extra_anchors": list(config.extra_anchors),
+    }
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+    return path
 
 
 @dataclass
@@ -392,7 +431,8 @@ def parse_resource_line(
 @dataclass
 class ResourceSeries:
     samples: list[ResourceSample] = field(default_factory=list)
-    _seen_keys: set[tuple[int, int]] = field(default_factory=set, repr=False)
+    _seen_keys: set = field(default_factory=set, repr=False)
+    revision: int = 0
     cpu_count: int = 0
     mem_count: int = 0
     cpu_sum: float = 0.0
@@ -409,11 +449,12 @@ class ResourceSeries:
         has_mem = sample.has_memory
         if not has_cpu and not has_mem:
             return False
-        key = (sample.line_no, sample.offset)
+        key = sample.offset if sample.offset > 0 else ("line", sample.line_no)
         if key in self._seen_keys:
             return False
         self._seen_keys.add(key)
         self.samples.append(sample)
+        self.revision += 1
         if has_cpu and sample.cpu_busy is not None:
             self.cpu_count += 1
             self.cpu_sum += sample.cpu_busy
@@ -475,7 +516,7 @@ class ResourceTracker:
         dev_sec: Optional[int] = None,
         line_no: int = 0,
         offset: int = 0,
-    ) -> bool:
+    ) -> Optional[ResourceSample]:
         (
             cpu_fields,
             cpu_busy,
@@ -485,7 +526,7 @@ class ResourceTracker:
             units_known,
         ) = parse_resource_line(text, self.config)
         if not cpu_fields and cpu_busy is None and not mem_bytes and mem_pct is None:
-            return False
+            return None
         sample = ResourceSample(
             line_no=line_no,
             offset=offset,
@@ -499,7 +540,7 @@ class ResourceTracker:
             mem_used_pct=mem_pct,
             mem_units_known=units_known,
         )
-        return self.series.add(sample)
+        return sample if self.series.add(sample) else None
 
 
 def _candidate_starts(mm, anchors: list[bytes], cancel=None) -> list[int]:

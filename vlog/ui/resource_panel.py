@@ -1,10 +1,11 @@
 """Bottom resource panel and trend chart for CPU/memory samples."""
 from __future__ import annotations
 
+import bisect
 from typing import Optional
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QPointF, QTimer, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -44,6 +45,14 @@ def _sample_time(sample: ResourceSample) -> str:
     return f"行 {sample.line_no}"
 
 
+def _sample_time_label(sample: ResourceSample) -> str:
+    if sample.pc_ms:
+        return "PC 时间"
+    if sample.dev_sec:
+        return "设备时间"
+    return "行号"
+
+
 class ResourceChart(QWidget):
     zoom_changed = Signal(int)
 
@@ -56,16 +65,89 @@ class ResourceChart(QWidget):
         self._drag_x = None
         self._drag_view = None
         self._hover_x = None
+        self._hover_sample = None
+        self._basis = "line"
+        self._basis_label = "行号"
+        self._cpu_points: list[tuple[float, float]] = []
+        self._mem_points: list[tuple[float, float]] = []
+        self._cpu_xs: list[float] = []
+        self._mem_xs: list[float] = []
+        self._hover_xs: list[float] = []
+        self._hover_samples: list[ResourceSample] = []
+        self._range = None
+        self._cache_series_id = None
+        self._cache_revision = -1
         self.setMinimumHeight(140)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(30)
+        self._hover_timer.timeout.connect(self._update_hover_tooltip)
+        self._hover_global = None
 
     def set_series(self, series: ResourceSeries):
-        self.series = series or ResourceSeries()
-        if not self._points("cpu_busy") and not self._points("mem_used_pct"):
+        series = series or ResourceSeries()
+        changed = (
+            id(series) != self._cache_series_id
+            or series.revision != self._cache_revision
+        )
+        self.series = series
+        if changed:
+            self._rebuild_cache()
+        if not self._cpu_points and not self._mem_points:
             self._view_start, self._view_end = 0.0, 1.0
         self._clamp_view()
         self.update()
+
+    def _rebuild_cache(self):
+        samples = self.series.samples
+        if samples and all(s.pc_ms for s in samples):
+            self._basis = "pc"
+            self._basis_label = "PC 时间"
+        elif samples and all(s.dev_sec for s in samples):
+            self._basis = "device"
+            self._basis_label = "设备时间"
+        else:
+            self._basis = "line"
+            self._basis_label = "行号"
+
+        cpu = []
+        mem = []
+        for sample in samples:
+            if sample.cpu_busy is not None:
+                x = self._x_for(sample)
+                cpu.append((x, float(sample.cpu_busy)))
+            if sample.mem_used_pct is not None:
+                x = self._x_for(sample)
+                mem.append((x, float(sample.mem_used_pct)))
+        self._cpu_points = sorted(cpu, key=lambda item: item[0])
+        self._mem_points = sorted(mem, key=lambda item: item[0])
+        self._cpu_xs = [item[0] for item in self._cpu_points]
+        self._mem_xs = [item[0] for item in self._mem_points]
+        hover = [(x, s) for s in samples if (x := self._x_for(s)) is not None]
+        hover.sort(key=lambda item: item[0])
+        self._hover_xs = [item[0] for item in hover]
+        self._hover_samples = [item[1] for item in hover]
+        points = cpu + mem
+        if points:
+            lo = min(item[0] for item in points)
+            hi = max(item[0] for item in points)
+            self._range = (lo, hi if hi > lo else lo + 1)
+        else:
+            self._range = None
+        self._cache_series_id = id(self.series)
+        self._cache_revision = self.series.revision
+
+    def _x_for(self, sample: ResourceSample) -> float:
+        if self._basis == "pc":
+            return float(sample.pc_ms or 0)
+        if self._basis == "device":
+            return float((sample.dev_sec or 0) * 1000)
+        return float(sample.line_no)
+
+    def _points(self, attr: str):
+        return list(self._cpu_points if attr == "cpu_busy" else self._mem_points)
 
     def set_dark(self, dark: bool):
         self.dark = bool(dark)
@@ -82,43 +164,16 @@ class ResourceChart(QWidget):
     def legend_labels(self):
         return ("CPU 使用率（忙时）", "内存使用率（应用占用）")
 
-    def _points(self, attr: str):
-        out = []
-        for sample in self.series.samples:
-            y = getattr(sample, attr)
-            if y is None:
-                continue
-            x = sample.pc_ms or (
-                sample.dev_sec * 1000 if sample.dev_sec else sample.line_no
-            )
-            out.append((x, float(y)))
-        return out
-
-    @staticmethod
-    def _thin(points: list[tuple[float, float]], limit: int = 2500):
-        if len(points) <= limit:
-            return points
-        step = max(1, len(points) // limit)
-        out = points[::step]
-        if out[-1] != points[-1]:
-            out.append(points[-1])
-        return out
+    def time_basis(self) -> str:
+        return self._basis_label
 
     def _full_range(self):
-        points = self._points("cpu_busy") + self._points("mem_used_pct")
-        if not points:
-            return None
-        xs = [x for x, _ in points]
-        lo, hi = min(xs), max(xs)
-        if hi <= lo:
-            hi = lo + 1
-        return lo, hi
+        return self._range
 
     def _visible_range(self):
-        full = self._full_range()
-        if full is None:
+        if self._range is None:
             return None
-        lo, hi = full
+        lo, hi = self._range
         span = hi - lo
         return lo + span * self._view_start, lo + span * self._view_end
 
@@ -132,11 +187,25 @@ class ResourceChart(QWidget):
 
     def _plot_rect(self):
         rect = self.rect().adjusted(0, 0, -1, -1)
-        left, top, right, bottom = 42, 38, self.width() - 12, self.height() - 24
-        plot = rect.adjusted(
+        left, top, right, bottom = 42, 38, self.width() - 12, self.height() - 38
+        return rect.adjusted(
             left, top, -(self.width() - right), -(self.height() - bottom)
         )
-        return plot
+
+    def _window(self, points, xs, lo, hi):
+        i = bisect.bisect_left(xs, lo)
+        j = bisect.bisect_right(xs, hi)
+        return points[i:j]
+
+    @staticmethod
+    def _thin(points: list[tuple[float, float]], limit: int = 800):
+        if len(points) <= limit:
+            return points
+        step = max(1, len(points) // limit)
+        out = points[::step]
+        if out[-1] != points[-1]:
+            out.append(points[-1])
+        return out
 
     def _apply_zoom(self, pivot_frac: float, factor: float):
         old_span = max(0.01, self.view_span())
@@ -156,7 +225,7 @@ class ResourceChart(QWidget):
         if not (event.modifiers() & Qt.ControlModifier):
             super().wheelEvent(event)
             return
-        if not self._full_range():
+        if self._range is None:
             event.accept()
             return
         plot = self._plot_rect()
@@ -172,7 +241,7 @@ class ResourceChart(QWidget):
         event.accept()
 
     def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton and self._full_range():
+        if event.button() == Qt.LeftButton and self._range is not None:
             self._drag_x = event.position().x()
             self._drag_view = (self._view_start, self._view_end)
             self.setCursor(Qt.ClosedHandCursor)
@@ -193,15 +262,31 @@ class ResourceChart(QWidget):
             event.accept()
             return
         self._hover_x = event.position().x()
-        sample = self._nearest_sample(self._hover_x)
-        if sample is not None:
-            QToolTip.showText(
-                event.globalPosition().toPoint(), self._tooltip_text(sample), self
-            )
-        else:
-            QToolTip.hideText()
+        self._hover_global = event.globalPosition()
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
         self.update()
         super().mouseMoveEvent(event)
+
+    def _update_hover_tooltip(self):
+        if self._hover_x is None or self._hover_global is None:
+            return
+        sample = self._nearest_sample(self._hover_x)
+        if sample is None:
+            QToolTip.hideText()
+            return
+        self._hover_sample = sample
+        QToolTip.showText(
+            self._hover_global.toPoint(), self._tooltip_text(sample), self
+        )
+
+    def leaveEvent(self, event):
+        self._hover_x = None
+        self._hover_global = None
+        self._hover_timer.stop()
+        QToolTip.hideText()
+        self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event):
         if self._drag_x is not None:
@@ -228,22 +313,18 @@ class ResourceChart(QWidget):
 
     def _nearest_sample(self, px: float):
         visible = self._visible_range()
-        if visible is None:
+        if visible is None or not self._hover_xs:
             return None
         plot = self._plot_rect()
         if plot.width() <= 0:
             return None
         frac = max(0.0, min(1.0, (px - plot.left()) / plot.width()))
         x = visible[0] + frac * (visible[1] - visible[0])
+        i = bisect.bisect_left(self._hover_xs, x)
         candidates = []
-        for sample in self.series.samples:
-            if sample.pc_ms:
-                sx = sample.pc_ms
-            elif sample.dev_sec:
-                sx = sample.dev_sec * 1000
-            else:
-                sx = sample.line_no
-            candidates.append((abs(sx - x), sample))
+        for j in (i - 1, i):
+            if 0 <= j < len(self._hover_samples):
+                candidates.append((abs(self._hover_xs[j] - x), self._hover_samples[j]))
         if not candidates:
             return None
         candidates.sort(key=lambda item: item[0])
@@ -252,7 +333,7 @@ class ResourceChart(QWidget):
     @staticmethod
     def _tooltip_text(sample: ResourceSample) -> str:
         when = _sample_time(sample)
-        lines = [when]
+        lines = [f"{_sample_time_label(sample)}：{when}"]
         if sample.cpu_busy is not None:
             lines.append(
                 f"CPU 使用率：{sample.cpu_busy:.1f}%（剩余 {100 - sample.cpu_busy:.1f}%）"
@@ -267,7 +348,7 @@ class ResourceChart(QWidget):
         return "\n".join(lines)
 
     def _format_x(self, value: float, span: float) -> str:
-        if value > 1_000_000_000_000:
+        if self._basis in ("pc", "device") and value > 1_000_000_000_000:
             return fmt_pc(int(value))[11:19] if span < 3_600_000 else fmt_pc(int(value))[5:16]
         return f"{value:.0f}"
 
@@ -280,8 +361,6 @@ class ResourceChart(QWidget):
         plot = self._plot_rect()
         if plot.width() < 20 or plot.height() < 20:
             return
-        cpu = self._points("cpu_busy")
-        mem = self._points("mem_used_pct")
         visible = self._visible_range()
         grid = QColor(c["border"])
         muted = QColor(c["muted"])
@@ -294,19 +373,14 @@ class ResourceChart(QWidget):
             tick_step = 25
         else:
             tick_step = 50
-        tick_values = list(range(0, 101, tick_step))
-        for value in tick_values:
+        for value in range(0, 101, tick_step):
             y = plot.bottom() - int(plot.height() * value / 100)
             p.setPen(QPen(grid, 1, Qt.DashLine))
             p.drawLine(plot.left(), y, plot.right(), y)
             p.setPen(muted)
             p.drawText(
-                0,
-                y - 8,
-                plot.left() - 6,
-                16,
-                Qt.AlignRight | Qt.AlignVCenter,
-                f"{value}%",
+                0, y - 8, plot.left() - 6, 16,
+                Qt.AlignRight | Qt.AlignVCenter, f"{value}%",
             )
         if visible is None:
             p.setPen(muted)
@@ -319,46 +393,39 @@ class ResourceChart(QWidget):
             span = 1
 
         def map_xy(x, y):
-            px = plot.left() + (x - xmin) / span * plot.width()
-            py = plot.bottom() - y / 100.0 * plot.height()
-            return px, py
+            return (
+                plot.left() + (x - xmin) / span * plot.width(),
+                plot.bottom() - y / 100.0 * plot.height(),
+            )
 
-        # Legend is laid out in two distinct positions (and wraps if narrow).
         fm = QFontMetrics(self.font())
         labels = list(self.legend_labels())
         if 16 + fm.horizontalAdvance(labels[0]) + 18 + 16 + fm.horizontalAdvance(labels[1]) > plot.width() - 8:
             labels = ["CPU 使用率", "内存使用率"]
-        x = plot.left() + 4
+        lx = plot.left() + 4
         legend_y = 14
         for idx, (label, color) in enumerate(
             ((labels[0], c["accent"]), (labels[1], c["ok"]))
         ):
             needed = 16 + fm.horizontalAdvance(label)
-            if idx == 1 and x + needed > plot.right() - 2:
-                x = plot.left() + 4
+            if idx == 1 and lx + needed > plot.right() - 2:
+                lx = plot.left() + 4
                 legend_y = 30
             p.setPen(QPen(QColor(color), 2))
-            p.drawLine(x, legend_y - 3, x + 12, legend_y - 3)
+            p.drawLine(lx, legend_y - 3, lx + 12, legend_y - 3)
             p.setPen(text)
-            p.drawText(x + 16, legend_y + 1, label)
-            x += needed + 18
+            p.drawText(lx + 16, legend_y + 1, label)
+            lx += needed + 18
 
-        def visible_points(points):
-            return [pt for pt in points if xmin <= pt[0] <= xmax]
-
-        cpu_vis = self._thin(visible_points(cpu))
-        mem_vis = self._thin(visible_points(mem))
+        cpu_vis = self._thin(self._window(self._cpu_points, self._cpu_xs, xmin, xmax))
+        mem_vis = self._thin(self._window(self._mem_points, self._mem_xs, xmin, xmax))
         for points, color in ((cpu_vis, c["accent"]), (mem_vis, c["ok"])):
             if not points:
                 continue
             p.setPen(QPen(QColor(color), 2))
-            last = None
-            for x, y in points:
-                px, py = map_xy(x, y)
-                if last is not None:
-                    p.drawLine(int(last[0]), int(last[1]), int(px), int(py))
-                last = (px, py)
-            # Show individual samples when the visible set is small enough.
+            poly = QPolygonF([QPointF(*map_xy(x, y)) for x, y in points])
+            if len(poly) > 1:
+                p.drawPolyline(poly)
             if len(points) <= 160:
                 p.setBrush(QColor(color))
                 p.setPen(Qt.NoPen)
@@ -368,9 +435,15 @@ class ResourceChart(QWidget):
                 p.setBrush(Qt.NoBrush)
 
         p.setPen(muted)
-        p.drawText(plot.left(), self.height() - 6, self._format_x(xmin, span))
+        p.drawText(plot.left(), self.height() - 18, self._format_x(xmin, span))
         end_text = self._format_x(xmax, span)
-        p.drawText(plot.right() - fm.horizontalAdvance(end_text), self.height() - 6, end_text)
+        p.drawText(
+            plot.right() - fm.horizontalAdvance(end_text),
+            self.height() - 18,
+            end_text,
+        )
+        p.setPen(text)
+        p.drawText(plot.left(), self.height() - 3, self.time_basis())
 
         if self._hover_x is not None and plot.left() <= self._hover_x <= plot.right():
             p.setPen(QPen(QColor(c["accent"]), 1, Qt.DashLine))
@@ -446,6 +519,7 @@ class ResourceDetailsDialog(QDialog):
 class ResourcePanel(QFrame):
     close_requested = Signal()
     sample_activated = Signal(object)
+    settings_requested = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -462,6 +536,8 @@ class ResourcePanel(QFrame):
         self.cpu_chip.setObjectName("resourceChip")
         self.mem_chip = QLabel("内存 --")
         self.mem_chip.setObjectName("resourceChip")
+        self.time_label = QLabel("时间 --")
+        self.time_label.setObjectName("resourceScope")
         self.zoom_label = QLabel("范围 100%")
         self.zoom_label.setObjectName("resourceScope")
         self.reset_btn = QToolButton()
@@ -470,6 +546,9 @@ class ResourcePanel(QFrame):
         self.details_btn = QToolButton()
         self.details_btn.setText("明细…")
         self.details_btn.clicked.connect(self._open_details)
+        self.settings_btn = QToolButton()
+        self.settings_btn.setText("解析设置…")
+        self.settings_btn.clicked.connect(self.settings_requested.emit)
         self.close_btn = QToolButton()
         self.close_btn.setText("收起")
         self.close_btn.clicked.connect(self.close_requested.emit)
@@ -480,9 +559,11 @@ class ResourcePanel(QFrame):
         head.addWidget(self.scope)
         head.addWidget(self.cpu_chip)
         head.addWidget(self.mem_chip)
+        head.addWidget(self.time_label)
         head.addWidget(self.zoom_label)
         head.addStretch(1)
         head.addWidget(self.details_btn)
+        head.addWidget(self.settings_btn)
         head.addWidget(self.reset_btn)
         head.addWidget(self.close_btn)
 
@@ -524,7 +605,9 @@ class ResourcePanel(QFrame):
     def set_series(self, series: ResourceSeries, scope: str = "全日志"):
         self.series = series or ResourceSeries()
         self.scope.setText(scope)
+        self.scope.setToolTip("资源统计独立于关键词过滤")
         self.chart.set_series(self.series)
+        self.time_label.setText(f"时间 {self.chart.time_basis()}")
         self.details_btn.setEnabled(bool(self.series.samples))
         if not self.series.has_cpu and not self.series.has_memory:
             self.cpu_chip.setText("CPU --")

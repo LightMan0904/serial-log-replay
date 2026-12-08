@@ -6,9 +6,12 @@ from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtGui import QWheelEvent
 from PySide6.QtWidgets import QApplication
 
-from vlog.resource_metrics import ResourceTracker
+from vlog.resource_metrics import ResourceConfig, ResourceTracker, load_resource_config
+from vlog.search import Query, Term
+from vlog.source import LogSource
 from vlog.ui.main_window import MainWindow
 from vlog.ui.resource_panel import ResourceChart, ResourcePanel
+from vlog.ui.resource_settings import ResourceSettingsDialog
 
 
 def wait_until(app, cond, timeout=20.0):
@@ -101,7 +104,44 @@ def test_chart_zoom_labels_and_reset(monkeypatch):
         assert chart.view_span() < 1.0
         chart.reset_view()
         assert chart.view_span() == 1.0
+        assert chart.time_basis() == "PC 时间"
+        assert "PC" in panel.time_label.text()
         panel.close()
+    finally:
+        w._stop_all()
+        w.close()
+
+
+def test_live_initial_resource_scan(monkeypatch, tmp_path):
+    from vlog.source import LogSource
+
+    app, w = make_window(monkeypatch)
+    try:
+        path = write_resource_log(tmp_path)
+        w.source = LogSource(path)
+        w._start_live()
+        assert wait_until(
+            app,
+            lambda: w.resource_scan_worker is None and len(w.resources.samples) > 0,
+            20,
+        )
+        assert "CPU" in w.resource_btn.text()
+        assert "内存" in w.resource_btn.text()
+        before = len(w.resources.samples)
+        # A keyword filter that excludes resource lines must not stop resource
+        # collection for the live chart.
+        w.current_query = Query(
+            alternatives=[[Term("NOMATCH", b"NOMATCH")]]
+        )
+        with open(path, "a", encoding="utf-8") as f:
+            for i in range(12, 18):
+                f.write(
+                    f"[16:35:{17 + i:02d}:950]2026-12-07 10:02:{5 + i:02d} INFO  "
+                    f":[1462][6800] cpu: USER={20 + i}, SYS=2.0, WAIT=1.0, "
+                    f"IDLE=20.0, SIRQ=0.0 -- PrintfSystemInfo 506/194\n"
+                )
+        assert wait_until(app, lambda: len(w.resources.samples) > before)
+        assert w.resources.latest_cpu_sample.cpu_busy is not None
     finally:
         w._stop_all()
         w.close()
@@ -161,3 +201,23 @@ def test_resource_panel_splitter_and_export(monkeypatch, tmp_path):
     finally:
         w._stop_all()
         w.close()
+
+
+def test_resource_settings_alias_save(tmp_path):
+    cfg = ResourceConfig()
+    path = tmp_path / "resource_aliases.json"
+    dlg = ResourceSettingsDialog(cfg, str(path))
+    dlg.cpu_fields["user"].setText("USRX, 用户X")
+    dlg.cpu_direct.setText("CPULOADX")
+    dlg.mem_fields["total"].setText("TOTX")
+    dlg.mem_fields["free"].setText("FREEX")
+    dlg.mem_direct.setText("MEMUSEX")
+    assert dlg.save()
+    loaded = load_resource_config(str(path))
+    assert "USRX" in loaded.cpu_aliases["user"]
+    tracker = ResourceTracker(loaded)
+    assert tracker.feed("cpu: CPULOADX=31% USRX=2", line_no=1)
+    assert tracker.feed("mem: MEMUSEX=62%", line_no=2)
+    assert tracker.series.cpu_peak == 31.0
+    assert tracker.series.mem_peak == 62.0
+    dlg.close()

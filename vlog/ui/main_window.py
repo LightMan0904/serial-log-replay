@@ -97,6 +97,7 @@ from .menu_button import TextMenuButton
 from .models import HitModel
 from .quick_notes import QuickNotesPanel
 from .resource_panel import ResourceChart, ResourcePanel
+from .resource_settings import ResourceSettingsDialog
 from .regex_builder import RegexBuilderDialog, SearchLineEdit
 from .reminder import ReminderManager
 from .snippet_popup import SnippetPopover
@@ -163,7 +164,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 1.2.0")
+        self.setWindowTitle("串口日志回放统计  版本 1.5.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -523,6 +524,7 @@ class MainWindow(QMainWindow):
         self.resource_panel.setVisible(False)
         self.resource_panel.close_requested.connect(self._hide_resource_panel)
         self.resource_panel.sample_activated.connect(self._locate_resource_sample)
+        self.resource_panel.settings_requested.connect(self._show_resource_settings)
 
         self.workspace_split = QSplitter(Qt.Vertical)
         self.workspace_split.setObjectName("workspaceSplit")
@@ -1085,6 +1087,7 @@ class MainWindow(QMainWindow):
         self._set_state("录制中", "#4caf72")
         self.status_label.setText("实时跟随：从当前时刻开始显示全部新日志")
         self.count_label.setText("实时 0 行")
+        self._start_resource_scan(build_index=True)
 
     def _stop_tail(self):
         self.tail_timer.stop()
@@ -1188,13 +1191,15 @@ class MainWindow(QMainWindow):
                 self.clock.add(p.pc_ms, p.dev_sec)
             self.dyn.process_line(p, p.text)
             if self.resource_tracker:
-                self.resource_tracker.feed(
+                resource_sample = self.resource_tracker.feed(
                     p.text,
                     p.pc_ms,
                     p.dev_sec if p.dev_valid else None,
                     p.line_no,
                     off,
                 )
+                if resource_sample is not None:
+                    self.resources.add(resource_sample)
             if self.current_query is not None:
                 if self._live_accept(p, p.text, raw):
                     dev = p.dev_sec if p.dev_valid else None
@@ -1824,20 +1829,28 @@ class MainWindow(QMainWindow):
             self.resource_panel.set_series(self.resources)
         self._update_resource_button()
 
-    def _start_resource_scan(self):
+    def _start_resource_scan(self, build_index: bool = False):
         self._stop_resource_scan()
-        self.resources = ResourceSeries()
-        self.resource_tracker = None
-        if not self.source or self.index is None or self.index.count <= 0:
+        if not self.source:
             self._update_resource_button()
             return
+        if not self.live:
+            self.resources = ResourceSeries()
+            self.resource_tracker = None
+        if not build_index:
+            if self.index is None or self.index.count <= 0:
+                self._update_resource_button()
+                return
+            scan_index = self.index
+        else:
+            scan_index = None
         self._resource_scan_seq += 1
         seq = self._resource_scan_seq
         self.resource_config = load_resource_config()
         self.resource_btn.setEnabled(True)
         self.resource_btn.setText("资源 分析中")
         self.resource_panel.set_scanning(True)
-        w = ResourceScanWorker(self.source, self.index, self.resource_config, self)
+        w = ResourceScanWorker(self.source, scan_index, self.resource_config, self)
         self.resource_scan_worker = w
         w.progress.connect(
             lambda done, total, phase, s=seq: self._on_resource_progress(
@@ -1858,7 +1871,14 @@ class MainWindow(QMainWindow):
         if seq != self._resource_scan_seq:
             return
         self.resource_scan_worker = None
-        self.resources = series or ResourceSeries()
+        scanned = series or ResourceSeries()
+        if self.live:
+            # Keep samples already received from the live tail and merge the
+            # one-time scan of the file contents that existed at open time.
+            for sample in scanned.samples:
+                self.resources.add(sample)
+        else:
+            self.resources = scanned
         self.resource_panel.set_scanning(False)
         self.resource_panel.set_series(
             self.resources,
@@ -1870,10 +1890,11 @@ class MainWindow(QMainWindow):
         if seq != self._resource_scan_seq:
             return
         self.resource_scan_worker = None
-        self.resources = ResourceSeries()
+        if not self.live:
+            self.resources = ResourceSeries()
         self.resource_panel.set_scanning(False)
         self.resource_panel.set_series(self.resources)
-        self.resource_btn.setText("资源 --")
+        self._update_resource_button()
         self.resource_btn.setToolTip(f"资源分析失败：{msg}")
 
     def _update_resource_button(self):
@@ -1934,7 +1955,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_resource_ui(self):
         self._update_resource_button()
-        if self.resource_panel.isVisible():
+        if self.resource_panel.isVisible() and self.resource_scan_worker is None:
             self.resource_panel.set_series(
                 self.resources, "实时" if self.live else "全日志"
             )
@@ -1948,6 +1969,25 @@ class MainWindow(QMainWindow):
             sample.pc_ms,
             sample.dev_sec,
         )
+
+    def _show_resource_settings(self):
+        dlg = ResourceSettingsDialog(self.resource_config, parent=self)
+        if not dlg.exec():
+            return
+        self.resource_config = dlg.build_config()
+        self._stop_resource_scan()
+        if self.live:
+            self.resources = ResourceSeries()
+            self.resource_tracker = ResourceTracker(self.resource_config)
+            self._last_resource_ui_ts = 0.0
+            self.resource_panel.set_scanning(True)
+            self.resource_panel.set_series(self.resources)
+            self._start_resource_scan(build_index=True)
+        elif self.source and self.index is not None and self.index.count > 0:
+            self._start_resource_scan()
+        else:
+            self._update_resource_button()
+        self.status_label.setText("资源解析配置已保存，正在按新关键词分析")
 
     def _stop_search(self):
         if self.search_worker:
