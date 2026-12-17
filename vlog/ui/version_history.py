@@ -81,9 +81,12 @@ class VersionHistoryDialog(QDialog):
         center.addWidget(self.list)
         center.addLayout(right, 1)
 
+        author = QLabel("作者：L19h4Man")
+        author.setObjectName("fieldHint")
         close_btn = QPushButton("关闭")
         close_btn.clicked.connect(self.accept)
         bottom = QHBoxLayout()
+        bottom.addWidget(author)
         bottom.addStretch(1)
         bottom.addWidget(close_btn)
 

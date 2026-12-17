@@ -16,6 +16,7 @@ if ($code -ne 0) { throw "PyInstaller failed: $code (see build.log)" }
 
 Copy-Item (Join-Path $PSScriptRoot 'README.md') (Join-Path $PSScriptRoot 'dist\VehicleLogLens\README.md') -Force
 Copy-Item (Join-Path $PSScriptRoot 'CHANGELOG.md') (Join-Path $PSScriptRoot 'dist\VehicleLogLens\CHANGELOG.md') -Force
+Copy-Item (Join-Path $PSScriptRoot 'LICENSE') (Join-Path $PSScriptRoot 'dist\VehicleLogLens\LICENSE') -Force
 Copy-Item (Join-Path $PSScriptRoot 'VERSION') (Join-Path $PSScriptRoot 'dist\VehicleLogLens\VERSION') -Force
 
 $zip = Join-Path $PSScriptRoot 'dist\VehicleLogLens.zip'

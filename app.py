@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# Copyright (c) 2026 L19h4Man. All rights reserved.
 """VehicleLogLens entry point."""
 from __future__ import annotations
 
