@@ -112,7 +112,7 @@ def test_v02_live_all_lines(tmp_path, monkeypatch):
         w.open_path(str(p))
         assert wait_until(app, lambda: w.state_label.text() == "录制中")
         w.search_edit.clear()
-        w.on_search()  # from now
+        w.on_search()  # empty Enter shows all live lines without resetting
         holder.write("[10:00:01:000]2026-12-02 10:00:01 INFO  :[1][1] alpha -- F\n")
         holder.flush()
         assert wait_until(app, lambda: w.index.count >= 1)

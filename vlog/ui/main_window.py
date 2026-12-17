@@ -164,7 +164,7 @@ class DetailRestoreBar(QFrame):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("串口日志回放统计  版本 1.5.0")
+        self.setWindowTitle("串口日志回放统计  版本 1.6.0")
         icon_path = resource_path("assets/app_icon.png")
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
@@ -279,6 +279,13 @@ class MainWindow(QMainWindow):
         self.scroll_btn.setEnabled(False)
         self.scroll_btn.setToolTip("仅实时录制日志可自动滚动")
         self.scroll_btn.toggled.connect(self._on_scroll_toggled)
+        self.live_reset_btn = QToolButton()
+        self.live_reset_btn.setText("从此刻")
+        self.live_reset_btn.setEnabled(False)
+        self.live_reset_btn.setToolTip(
+            "实时模式下从当前时刻重新开始显示和资源统计；会清空已有实时记录"
+        )
+        self.live_reset_btn.clicked.connect(self._restart_live_from_now)
         self.state_label = QLabel("未加载")
         self.mode_combo = QComboBox()
         self.mode_combo.addItems(["自动检测", "全程分析", "实时跟随"])
@@ -314,6 +321,7 @@ class MainWindow(QMainWindow):
         top.addWidget(self.open_btn)
         top.addWidget(self.file_label, 1)
         top.addWidget(self.scroll_btn)
+        top.addWidget(self.live_reset_btn)
         top.addWidget(self.state_label)
         top.addWidget(QLabel("模式"))
         top.addWidget(self.mode_combo)
@@ -993,6 +1001,7 @@ class MainWindow(QMainWindow):
         self.view_mode = "all"
         self._set_auto_scroll(False)
         self.scroll_btn.setEnabled(False)
+        self.live_reset_btn.setEnabled(False)
         self._reset_resources()
 
     # ------------------------------------------------------------------
@@ -1005,6 +1014,7 @@ class MainWindow(QMainWindow):
         self.reminder_manager.close_all()
         self._set_auto_scroll(False)
         self.scroll_btn.setEnabled(False)
+        self.live_reset_btn.setEnabled(False)
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.search_btn.setEnabled(False)
@@ -1082,6 +1092,7 @@ class MainWindow(QMainWindow):
         self._reset_notify_counts()
         self.event_panel.update_snapshot(self.dyn.snapshot())
         self.scroll_btn.setEnabled(True)
+        self.live_reset_btn.setEnabled(True)
         self._set_auto_scroll(True)
         self._refresh_file_label()
         self._set_state("录制中", "#4caf72")
@@ -1113,10 +1124,11 @@ class MainWindow(QMainWindow):
         self.tail_timer.start(500)
         self._reset_notify_counts()
         self.scroll_btn.setEnabled(True)
+        self.live_reset_btn.setEnabled(True)
         self._set_auto_scroll(True)
         self._refresh_file_label()
         self._set_state("录制中", "#4caf72")
-        self.status_label.setText("实时跟随：从本次回车时刻开始显示")
+        self.status_label.setText("实时跟随：已从当前时刻重新开始显示和资源统计")
         self.count_label.setText("实时 0 行")
 
     def _reset_notify_counts(self):
@@ -1359,19 +1371,17 @@ class MainWindow(QMainWindow):
 
         if not text:
             if self.live:
-                self._reset_live_from_now()
                 if start is not None or end is not None or level or scope != "all":
                     q = Query(match_all=True)
                     if level:
                         q.levels = {level}
                     self.current_query = q
-                    self.hit_model.clear()
-                    self.table.setModel(self.hit_model)
-                    self._apply_columns()
-                    self.view_mode = "hits"
-                    self.status_label.setText("实时跟随：从本次回车时刻开始，按当前过滤条件显示")
-                    if self._auto_scroll:
-                        QTimer.singleShot(0, self._scroll_to_bottom)
+                    self._start_search(q, start, end, scope)
+                    return
+                # Clearing a filter only returns to the all-lines view of the
+                # current live session. It must not reset the tail, index or
+                # resource series. The explicit "从此刻" button does that.
+                self._show_all_live_logs_preserving_session()
                 return
             if (
                 not self.live
@@ -1404,6 +1414,29 @@ class MainWindow(QMainWindow):
             q.levels = {level}
         self.current_query = q
         self._start_search(q, start, end, scope)
+
+    def _show_all_live_logs_preserving_session(self):
+        """Leave a filter without resetting live rows or resource samples."""
+        self._stop_search()
+        self.progress.setVisible(False)
+        self.stop_btn.setVisible(False)
+        self.search_btn.setEnabled(True)
+        self.hit_model.clear()
+        self.current_query = None
+        if self.all_model is not None:
+            self.table.setModel(self.all_model)
+            self._apply_columns()
+        self.view_mode = "all"
+        self.count_label.setText(
+            f"实时 {self.index.count:,} 行" if self.index is not None else "实时 0 行"
+        )
+        self.status_label.setText("已显示全部实时日志；资源统计保持连续")
+        if self._auto_scroll:
+            QTimer.singleShot(0, self._scroll_to_bottom)
+
+    def _restart_live_from_now(self):
+        if self.source and self.live:
+            self._reset_live_from_now()
 
     def _start_search(self, q, start, end, scope):
         self._stop_search()
