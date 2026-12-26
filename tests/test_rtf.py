@@ -1,5 +1,6 @@
 import os
 import time
+from pathlib import Path
 
 from PySide6.QtWidgets import QApplication
 
@@ -103,3 +104,57 @@ def test_invalid_rtf_is_rejected(tmp_path):
         assert "时间前缀" in str(exc)
     else:
         raise AssertionError("non-serial RTF should be rejected")
+
+
+def test_rtf_uses_app_cache_when_system_temp_fails(tmp_path, monkeypatch):
+    import tempfile
+
+    local = tmp_path / "local"
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.setattr(
+        tempfile,
+        "gettempdir",
+        lambda: (_ for _ in ()).throw(FileNotFoundError("no usable tempdir")),
+    )
+    p = tmp_path / "rtf_20261016091558.rtf"
+    make_rtf(p)
+    doc = convert_rtf(str(p))
+    try:
+        assert Path(doc.text_path).parent == local / "VehicleLogLens" / "rtf-cache"
+        assert Path(doc.text_path).exists()
+    finally:
+        discard_document(doc)
+
+
+def test_rtf_falls_back_to_next_writable_cache(tmp_path, monkeypatch):
+    local = tmp_path / "local-is-a-file"
+    local.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    p = tmp_path / "rtf_20261016091558.rtf"
+    make_rtf(p)
+    doc = convert_rtf(str(p))
+    try:
+        assert Path(doc.text_path).parent == tmp_path / "roaming" / "VehicleLogLens" / "rtf-cache"
+    finally:
+        discard_document(doc)
+
+
+def test_rtf_falls_back_to_portable_cache_next_to_app(tmp_path, monkeypatch):
+    import vlog.rtf as rtf_mod
+
+    bad = tmp_path / "blocked"
+    bad.write_text("x", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(bad / "local"))
+    monkeypatch.setenv("APPDATA", str(bad / "roaming"))
+    app_dir = tmp_path / "app"
+    monkeypatch.setattr(rtf_mod, "__file__", str(app_dir / "vlog" / "rtf.py"))
+    p = tmp_path / "rtf_20261016091558.rtf"
+    make_rtf(p)
+    doc = convert_rtf(str(p))
+    try:
+        assert Path(doc.text_path).parent == app_dir / ".rtf-cache"
+        assert Path(doc.text_path).exists()
+    finally:
+        discard_document(doc)

@@ -12,7 +12,7 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import re
-import tempfile
+import sys
 from dataclasses import dataclass
 from typing import Optional
 
@@ -201,6 +201,80 @@ def _extract_text(raw: bytes) -> tuple[str, str]:
     return "\n".join(lines), codec
 
 
+def _rtf_temp_candidates() -> list[str]:
+    """Writable locations for the converted RTF text, in preference order.
+
+    ``tempfile``'s default directory discovery can fail when the app is
+    launched by file association (different working directory / process
+    context).  Do not rely solely on TEMP; use the app's own cache directories,
+    including a portable cache next to the executable for locked-down hosts.
+    """
+    directories: list[str] = []
+    for env_name in ("LOCALAPPDATA", "APPDATA"):
+        base = os.environ.get(env_name)
+        if base:
+            directories.append(os.path.join(base, "VehicleLogLens", "rtf-cache"))
+    # Portable fallback: next to the exe in a packaged build, or the project
+    # root when running from source.
+    if getattr(sys, "frozen", False):
+        app_dir = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        app_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    directories.append(os.path.join(app_dir, ".rtf-cache"))
+    user_home = os.path.expanduser("~")
+    if user_home and user_home != "~":
+        directories.append(os.path.join(user_home, ".vehicleloglens", "rtf-cache"))
+    for env_name in ("TEMP", "TMP"):
+        base = os.environ.get(env_name)
+        if base:
+            directories.append(base)
+    return directories
+
+
+def _write_converted_text(text: str) -> str:
+    errors: list[str] = []
+    tried: set[str] = set()
+    for directory in _rtf_temp_candidates():
+        key = os.path.abspath(directory)
+        if key in tried:
+            continue
+        tried.add(key)
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except OSError as exc:
+            errors.append(f"{directory}: {exc}")
+            continue
+        # Avoid tempfile.mkstemp here: with some file-association launch
+        # contexts its default temp-dir probe can spin/fail on locked-down
+        # hosts.  Use a bounded create-exclusive loop in each chosen dir.
+        for _ in range(16):
+            path = os.path.join(
+                directory, "vll_rtf_" + os.urandom(6).hex() + ".txt"
+            )
+            try:
+                f = open(path, "x", encoding="utf-8", newline="\n")
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                errors.append(f"{directory}: {exc}")
+                break
+            try:
+                with f:
+                    f.write(text)
+                    if text and not text.endswith("\n"):
+                        f.write("\n")
+                return path
+            except OSError as exc:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                errors.append(f"{directory}: {exc}")
+                break
+    detail = "; ".join(errors[:3]) if errors else "没有可用的临时目录"
+    raise OSError(f"无法创建 RTF 转换临时文件：{detail}")
+
+
 def convert_rtf(path: str) -> RtfDocument:
     """Convert one RTF serial log to a temporary UTF-8 text file.
 
@@ -222,18 +296,7 @@ def convert_rtf(path: str) -> RtfDocument:
         raise ValueError("RTF 中没有发现可识别的串口时间前缀")
 
     start_date, date_source = _guess_start_date(path, stamps)
-    fd, temp_path = tempfile.mkstemp(prefix="vll_rtf_", suffix=".txt")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text)
-            if text and not text.endswith("\n"):
-                f.write("\n")
-    except Exception:
-        try:
-            os.remove(temp_path)
-        except OSError:
-            pass
-        raise
+    temp_path = _write_converted_text(text)
 
     return RtfDocument(
         original_path=path,
